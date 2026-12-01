@@ -9,6 +9,13 @@ const object = value => value !== null && typeof value === "object" && !Array.is
 const apiErrorLabel = /^\[API\s*(?:Error|错误|錯誤)\]/i;
 const statusMessage = /\b(?:http(?:\s+status)?|status(?:\s+code)?)\s*[:=]?\s*(429|503)\b|\b(503)\s+(?:Service\s+)?Unavailable\b|\b(429)\s+(?:Too\s+Many\s+Requests|Resource\s+Exhausted)\b/i;
 const nativeToolFields = ["toolCall", "toolResponse", "functionCall", "functionResponse", "executableCode", "codeExecutionResult"];
+const validRegion = value => typeof value === "string" && value.length <= 63 &&
+  /^(?:global|us|eu|[a-z]+(?:-[a-z]+)+\d+)$/.test(value);
+
+export function parseFallbackRegions(value) {
+  const regions = [...new Set((typeof value === "string" ? value : "").trim().split(/[\s,，]+/).filter(Boolean))];
+  return regions.length <= 2 && regions.every(validRegion) ? regions : null;
+}
 
 function statusFromMessage(message) {
   const match = statusMessage.exec(message);
@@ -324,7 +331,10 @@ export function restoreNativeStream(response, settings, notify = () => {}, conti
   let tagStopped = false, receivedStopUsage = false, upstreamFinish, usageSeen = false;
   let retryState = continuation?.retryState;
   let responseHeaders = response.headers;
+  let bytesRead = 0, lastRead;
   const report = continuation?.report ?? (() => {});
+  const reportReadEnd = stage => report(stage, { bytesRead, lastReadAgoMs: lastRead === undefined
+    ? null : Math.round(performance.now() - lastRead) });
   const event = value => encoder.encode("data: " + (typeof value === "string" ? value : JSON.stringify(value)) + "\n\n");
   async function stop(controller, status, outcome, fields = {}) {
     ended = true;
@@ -360,6 +370,8 @@ export function restoreNativeStream(response, settings, notify = () => {}, conti
     decoder = new TextDecoder();
     incoming = "";
     sourceDone = false;
+    bytesRead = 0;
+    lastRead = undefined;
   }
   async function openNext() {
     const prefix = pendingPrefix;
@@ -378,13 +390,25 @@ export function restoreNativeStream(response, settings, notify = () => {}, conti
           const separator = /\r?\n\r?\n/.exec(incoming);
           if (!separator) {
             if (sourceDone) {
+              if (!tagStopped && !upstreamFinish) reportReadEnd("upstream-eof");
               if (!pendingPrefix) return finishStream(controller);
               await openNext();
               continue;
             }
-            const { value, done } = await reader.read();
+            let chunk;
+            try {
+              chunk = await reader.read();
+            } catch (error) {
+              if (!ended && error?.name !== "AbortError") reportReadEnd("body-read-error");
+              throw error;
+            }
             if (ended) return;
+            const { value, done } = chunk;
             sourceDone = done;
+            if (value?.byteLength) {
+              bytesRead += value.byteLength;
+              lastRead = performance.now();
+            }
             incoming += decoder.decode(value, { stream: !done });
             // Some TauriTavern bridges close immediately after the final data line.
             if (done && incoming.trim()) incoming += "\n\n";
@@ -530,16 +554,20 @@ export function vertexFetch(originalFetch, readSettings, notify = () => {}, orig
     headers.delete("content-length");
     const send = async (payload, signal) => {
       const options = { headers, body: JSON.stringify(payload), ...(signal ? { signal } : {}) };
-      report("request");
+      const region = validRegion(payload.vertexai_region) ? { region: payload.vertexai_region } : {};
+      report("request", region);
       const response = await (input instanceof Request
         ? originalFetch(new Request(request, options))
         : originalFetch(input, { ...init, ...options }));
-      report("http", { status: response.status });
+      report("http", { status: response.status, ...region });
       return response;
     };
     const added = JSON.parse(prepared.custom_include_body);
     const originalBudget = added.generationConfig?.maxOutputTokens ?? prepared.max_tokens;
     let remaining = originalBudget;
+    let region = validRegion(prepared.vertexai_region) ? prepared.vertexai_region : undefined;
+    const fallbackRegions = prepared.vertexai_auth_mode === "full" && region
+      ? (parseFallbackRegions(settings.fallbackRegions) ?? []).filter(fallback => fallback !== region) : [];
     const cancel = new AbortController();
     const segmented = Number.isSafeInteger(originalBudget) && originalBudget > 65536;
     const makeSegment = prefix => {
@@ -554,7 +582,8 @@ export function vertexFetch(originalFetch, readSettings, notify = () => {}, orig
       const custom = added.generationConfig?.maxOutputTokens === undefined
         ? prepared.custom_include_body
         : JSON.stringify({ ...added, generationConfig: { ...added.generationConfig, maxOutputTokens: budget } });
-      return { ...prepared, messages, max_tokens: budget, custom_include_body: custom };
+      return { ...prepared, ...(region ? { vertexai_region: region } : {}), messages,
+        max_tokens: budget, custom_include_body: custom };
     };
     let nextPayload = segmented ? makeSegment("") : prepared;
     const continuationSignal = AbortSignal.any([request.signal, cancel.signal]);
@@ -565,9 +594,15 @@ export function vertexFetch(originalFetch, readSettings, notify = () => {}, orig
     const retryState = { count: retryCount, seconds: retrySeconds, attempts: 0,
       retry: async (delay, status, attempt) => {
         report("retry", { status, attempt, maxAttempts: retryCount, waitMs: delay });
-        notify(`Vertex 第 ${segments || 1} 段遇到 ${status}，${Math.round(delay / 100) / 10} 秒后重试（${attempt}/${retryCount}）`);
+        const fallback = status === 429 ? fallbackRegions.shift() : undefined;
+        notify(`Vertex 第 ${segments || 1} 段遇到 ${status}，${Math.round(delay / 100) / 10} 秒后${fallback ? `切到 ${fallback}` : "重试"}（${attempt}/${retryCount}）`);
         await waitForRetry(delay, continuationSignal);
         continuationSignal.throwIfAborted();
+        if (fallback) {
+          report("region-switch", { fromRegion: region, region: fallback });
+          region = fallback;
+          nextPayload = { ...nextPayload, vertexai_region: region };
+        }
         return send(nextPayload, continuationSignal);
       },
     };

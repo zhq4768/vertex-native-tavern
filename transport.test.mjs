@@ -60,6 +60,65 @@ test("initial HTTP then SSE 429 retry the same request within one retry budget",
   assert.deepEqual(requests.slice(1), [requests[0], requests[0]]);
 });
 
+test("native Standard 429 fallback changes only region and keeps it for the next segment", async () => {
+  const sent = [], diagnostics = [];
+  const wrapped = vertexFetch(async (_, init) => {
+    sent.push(JSON.parse(init.body));
+    if (sent.length === 1) return Response.json({ error: { code: 429 } }, { status: 429 });
+    if (sent.length === 2) return upstream({ candidates: [{ index: 0, content: { parts: [
+      { text: "[API 错误]\nVertex AI endpoint failed with status 429: exhausted" },
+    ] } }] });
+    if (sent.length === 3) return upstream(frame([tool("First. ", true)], "MAX_TOKENS"));
+    return upstream(frame([tool("Second.", false)], "STOP"));
+  }, () => ({ ...config, retryCount: 2, retrySeconds: 0, fallbackRegions: "us, eu" }),
+  undefined, origin, diagnostic => diagnostics.push(diagnostic));
+  const response = await wrapped(route, { method: "POST", body: JSON.stringify({
+    ...request, max_tokens: 90000, vertexai_auth_mode: "full", vertexai_region: "global",
+  }) });
+  assert.equal(visible(await response.text()), "First. Second.");
+  assert.deepEqual(sent.map(body => body.vertexai_region), ["global", "us", "eu", "eu"]);
+  assert.deepEqual(sent.slice(1, 3).map(body => ({ ...body, vertexai_region: "global" })), [sent[0], sent[0]]);
+  assert.deepEqual(diagnostics.at(-1).events.filter(item => item.stage === "region-switch")
+    .map(({ fromRegion, region }) => [fromRegion, region]), [["global", "us"], ["us", "eu"]]);
+});
+
+test("region fallback cannot replay a segment after new text or change Express and 503 requests", async () => {
+  for (const [auth, status, partial, count, expected] of [
+    ["full", 429, true, 2, ["global"]], ["full", 429, false, 0, ["global"]],
+    ["full", 503, false, 1, ["global", "global"]], ["express", 429, false, 1, ["global", "global"]],
+  ]) {
+    const regions = [];
+    const wrapped = vertexFetch(async (_, init) => {
+      regions.push(JSON.parse(init.body).vertexai_region);
+      if (partial) return upstream(frame([tool("Keep this. ", true)]), { error: { code: status } });
+      return Response.json({ error: { code: status } }, { status });
+    }, () => ({ ...config, retryCount: count, retrySeconds: 0, fallbackRegions: "us" }), undefined, origin);
+    const response = await wrapped(route, { method: "POST", body: JSON.stringify({
+      ...request, vertexai_auth_mode: auth, vertexai_region: "global",
+    }) });
+    const text = await response.text();
+    if (partial) assert.equal(visible(text), "Keep this. ");
+    assert.deepEqual(regions, expected);
+  }
+});
+
+test("stream read failure diagnostics preserve output and contain no raw response text", async () => {
+  const chunk = new TextEncoder().encode(encode(frame([tool("Already delivered.", true)])));
+  const response = new Response(new ReadableStream({
+    start(controller) { controller.enqueue(chunk); },
+    pull(controller) { controller.error(new Error("private transport error")); },
+  }, { highWaterMark: 0 }), { headers: { "content-type": "text/event-stream" } });
+  let diagnostic;
+  const wrapped = vertexFetch(async () => response, () => config, undefined, origin, record => { diagnostic = record; });
+  const result = await wrapped(route, { method: "POST", body: JSON.stringify(request) });
+  assert.equal(visible(await result.text()), "Already delivered.");
+  assert.equal(diagnostic.outcome, "stream-error");
+  const readError = diagnostic.events.find(item => item.stage === "body-read-error");
+  assert.equal(readError.bytesRead, chunk.byteLength);
+  assert.ok(Number.isInteger(readError.lastReadAgoMs));
+  assert.doesNotMatch(JSON.stringify(diagnostic), /private transport error|Already delivered/);
+});
+
 test("same-origin adapter consumes Google native SSE on the same URL", async () => {
   let count = 0;
   const signal = new AbortController().signal;

@@ -1,4 +1,4 @@
-import { resumeRetryDefaults, vertexFetch } from "./transport.mjs";
+import { parseFallbackRegions, resumeRetryDefaults, vertexFetch } from "./transport.mjs";
 
 const key = "vertex-native-text-transport";
 const context = globalThis.SillyTavern?.getContext?.();
@@ -57,6 +57,7 @@ if (globalThis.__TAURITAVERN__ && context && !globalThis[registered]) {
       input.step = "1";
       input.required = true;
     }
+    const fallbackRegions = field("服务账号 429 备用区域", "text", stored.fallbackRegions, "留空关闭，最多两个，以逗号分隔");
     status = document.createElement("small");
     status.setAttribute("role", "status");
     status.textContent = "适用于原生 Vertex 真流式文本。最大回复超过 65,536 tokens 时启用分段续写。";
@@ -81,7 +82,7 @@ if (globalThis.__TAURITAVERN__ && context && !globalThis[registered]) {
     let pinned;
     function showRecord() {
       const record = recent.get(Number(requestList.value));
-      log.textContent = record ? JSON.stringify({ extensionVersion: "0.1.9", ...record }, null, 2) : "暂无请求";
+      log.textContent = record ? JSON.stringify({ extensionVersion: "0.1.10", ...record }, null, 2) : "暂无请求";
       copy.disabled = !record;
     }
     refreshRecent = () => {
@@ -113,9 +114,14 @@ if (globalThis.__TAURITAVERN__ && context && !globalThis[registered]) {
       const settings = { enabled: enabled.checked, model: model.value.trim(), tag: tag.value.trim(),
         count: count.valueAsNumber, exempt: exempt.value.trim(),
         waitForStopUsage: waitForStopUsage.checked,
-        retryCount: retryCount.valueAsNumber, retrySeconds: retrySeconds.valueAsNumber };
+        retryCount: retryCount.valueAsNumber, retrySeconds: retrySeconds.valueAsNumber,
+        fallbackRegions: fallbackRegions.value.trim() };
       if (!retryCount.validity.valid || !retrySeconds.validity.valid) {
         notify("重试次数可填 0–20，间隔可填 0–300 秒，均填整数。");
+        return;
+      }
+      if (!parseFallbackRegions(settings.fallbackRegions)) {
+        notify("请填写最多两个 Vertex 区域代码，并以逗号分隔。");
         return;
       }
       const name = /^[A-Za-z_][A-Za-z0-9_.:\x2d]{0,63}$/;
