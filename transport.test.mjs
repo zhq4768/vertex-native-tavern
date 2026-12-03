@@ -102,6 +102,53 @@ test("region fallback cannot replay a segment after new text or change Express a
   }
 });
 
+test("native service-account text uses global only for supported models with no selected region", async () => {
+  for (const [model, auth, region, expected] of [
+    ["gemini-4-carbon", "full", undefined, ["global", "eu"]],
+    ["gemini-4-neon", "full", "", ["global", "eu"]],
+    ["gemini-4-hydrogen", "full", undefined, ["global", "eu"]],
+    ["gemini-4-carbon", "full", "us", ["us", "eu"]],
+    ["gemini-4-argon", "full", undefined, [undefined, undefined]],
+    ["gemini-4-carbon", "express", undefined, [undefined, undefined]],
+  ]) {
+    const sent = [];
+    const wrapped = vertexFetch(async (_, init) => {
+      sent.push(JSON.parse(init.body).vertexai_region);
+      if (sent.length === 1) return new Response(null, { status: 429 });
+      return upstream(frame([tool("Recovered.", false)], "STOP"));
+    }, () => ({ ...config, retryCount: 1, retrySeconds: 0, fallbackRegions: "eu" }), undefined, origin);
+    const response = await wrapped(route, { method: "POST", body: JSON.stringify({
+      ...request, max_tokens: 8192, model, vertexai_auth_mode: auth, vertexai_region: region,
+    }) });
+    assert.equal(visible(await response.text()), "Recovered.");
+    assert.deepEqual(sent, expected);
+  }
+});
+
+test("cached native requests retain the original location across HTTP and in-stream 429", async () => {
+  const cache = "projects/example/locations/us/cachedContents/fixture";
+  for (const addition of [{ cachedContent: cache }, { cached_content: cache },
+    { custom_include_body: JSON.stringify({ cachedContent: cache }) },
+    { custom_include_body: { cached_content: cache } }]) {
+    for (const primary of ["us", undefined]) {
+      const sent = [];
+      const wrapped = vertexFetch(async (_, init) => {
+        sent.push(JSON.parse(init.body));
+        if (sent.length === 1) return new Response(null, { status: 429 });
+        if (sent.length === 2) return upstream({ error: { code: 429 } });
+        return upstream(frame([tool("Same region.", false)], "STOP"));
+      }, () => ({ ...config, retryCount: 2, retrySeconds: 0, fallbackRegions: "eu" }), undefined, origin);
+      const response = await wrapped(route, { method: "POST", body: JSON.stringify({
+        ...request, ...addition, model: "gemini-4-carbon", max_tokens: 8192,
+        vertexai_auth_mode: "full", vertexai_region: primary,
+      }) });
+      assert.equal(visible(await response.text()), "Same region.");
+      assert.deepEqual(sent.map(body => body.vertexai_region), [primary, primary, primary]);
+      assert.deepEqual(sent.slice(1), [sent[0], sent[0]]);
+    }
+  }
+});
+
 test("stream read failure diagnostics preserve output and contain no raw response text", async () => {
   const chunk = new TextEncoder().encode(encode(frame([tool("Already delivered.", true)])));
   const response = new Response(new ReadableStream({

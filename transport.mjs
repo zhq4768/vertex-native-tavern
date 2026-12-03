@@ -565,8 +565,15 @@ export function vertexFetch(originalFetch, readSettings, notify = () => {}, orig
     const added = JSON.parse(prepared.custom_include_body);
     const originalBudget = added.generationConfig?.maxOutputTokens ?? prepared.max_tokens;
     let remaining = originalBudget;
-    let region = validRegion(prepared.vertexai_region) ? prepared.vertexai_region : undefined;
-    const fallbackRegions = prepared.vertexai_auth_mode === "full" && region
+    const serviceAccount = prepared.vertexai_auth_mode === "full";
+    const pinnedCache = Boolean(prepared.cachedContent || prepared.cached_content || added.cachedContent || added.cached_content);
+    const selectedRegion = typeof prepared.vertexai_region === "string" ? prepared.vertexai_region.trim().toLowerCase() : "";
+    const defaultGlobal = serviceAccount && !pinnedCache && !selectedRegion &&
+      /^gemini-4-(?:carbon|neon|hydrogen)$/i.test(prepared.model);
+    const initialPayload = defaultGlobal ? { ...prepared, vertexai_region: "global" } : prepared;
+    const regionName = defaultGlobal ? "global" : selectedRegion;
+    let region = validRegion(regionName) ? regionName : undefined;
+    const fallbackRegions = serviceAccount && !pinnedCache && region
       ? (parseFallbackRegions(settings.fallbackRegions) ?? []).filter(fallback => fallback !== region) : [];
     const cancel = new AbortController();
     const segmented = Number.isSafeInteger(originalBudget) && originalBudget > 65536;
@@ -582,10 +589,10 @@ export function vertexFetch(originalFetch, readSettings, notify = () => {}, orig
       const custom = added.generationConfig?.maxOutputTokens === undefined
         ? prepared.custom_include_body
         : JSON.stringify({ ...added, generationConfig: { ...added.generationConfig, maxOutputTokens: budget } });
-      return { ...prepared, ...(region ? { vertexai_region: region } : {}), messages,
+      return { ...initialPayload, ...(region ? { vertexai_region: region } : {}), messages,
         max_tokens: budget, custom_include_body: custom };
     };
-    let nextPayload = segmented ? makeSegment("") : prepared;
+    let nextPayload = segmented ? makeSegment("") : initialPayload;
     const continuationSignal = AbortSignal.any([request.signal, cancel.signal]);
     const retryCount = Number.isInteger(settings.retryCount) && settings.retryCount >= 0 && settings.retryCount <= 20
       ? settings.retryCount : resumeRetryDefaults.retryCount;

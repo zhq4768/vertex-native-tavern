@@ -1,4 +1,4 @@
-# Vertex 原生正文传输 0.1.10
+# Vertex 原生正文传输 0.1.11
 
 TauriTavern 的本地扩展，用于通过完整服务账号 JSON 认证的原生 Google Vertex AI 连接。服务账号在酒馆的 Vertex 面板配置，由 TauriTavern 后台换取 OAuth 令牌、选择请求端点并访问 Google。扩展在 WebView 中处理正文传输和回复流。
 
@@ -21,6 +21,7 @@ TauriTavern 的本地扩展，用于通过完整服务账号 JSON 认证的原�
 - 最大回复超过 65,536 tokens 时，原生连接每段最多请求 32,768 tokens，最多五段。若一段收到长度或函数格式中断，且已经输出正文并剩有预算，扩展保留原始消息，将已输出正文作为上一条助手回复，再用一条短指令要求 `vertex_deliver_text` 在 `content` 中交付接下来的正文。每段合并进同一条酒馆回复，去除可确认的重复开头或接缝重叠，并交付上一段结束标志之后的用量帧。
 - 首段和续写段在输出内容前遇到 429 或 503 时，可以重发同一段。每段独立计数，0 次关闭额外重试。默认首次等 10 秒，后续间隔逐步翻倍并加入少量随机延迟。支持 HTTP 和流内错误，以及 `Retry-After` 或 `RetryInfo`。如果上游要求等待超过 300 秒，将直接报告错误。收到本段内容后发生错误时，保留已交付内容并停止重试。
 - 配置了备用区域的服务账号请求，遇到可重试的 429 时按顺序换区，沿用每段重试次数和等待设置。后续分段从当前区域继续。503 在当前区域重试。区域选择和 OAuth 仍由 TauriTavern 执行。
+- 服务账号使用 Gemini 4 Carbon、Neon 或 Hydrogen 且没有指定地区时，默认从 `global` 发起。显式带 `cachedContent` 或 `cached_content` 的请求会沿用原区域，429 仍可按原策略同区重试。
 - Canary 的 `/llmlog` 打开请求查看器，可在实际生成后查看 Vertex 请求及响应。提示词管理器的「预览请求」在扩展改写前组装，适合检查酒馆预设。
 - 上游正常完成、安全结束或达到截停标签时结束当前回复。取消当前回复也会取消后续请求。遇到意外断流会显示错误并保留已收到的正文。
 - 截停默认立即断开。可勾选「截停后等 Google 结束并回报用量」，正文仍在标签处立即停显，扩展继续读取同一条流的 `usageMetadata`。标签后的上游生成仍可能计费。用量缺失时面板会提示，扩展不会估算补齐。
@@ -46,7 +47,7 @@ TauriTavern 的本地扩展，用于通过完整服务账号 JSON 认证的原�
 | 客户端工具、Google Search、预设正文工具 | 普通工具和搜索交由 Canary 原生处理。自定义正文工具及 `soliumbra_reply` 的多字段传输需要单独适配预设。 |
 | 非流式交付、Unicode/GBK 转码、文字转图 | 参考项目的可选功能。本扩展专注于使用原始输入的真流式正文。 |
 
-本版参考酒馆插件 [0.22.0 的区域兜底](https://github.com/ken050210/vertex-streaming-anti-truncation/commit/58e85bdc455c7aedb06df2230d7139a769dd9f1e) 和 [0.22.1 的流读取诊断](https://github.com/ken050210/vertex-streaming-anti-truncation/commit/a701a74c5b406d3a2c21a28836493493558c5537)。
+本版参考酒馆插件 [0.22.2 的默认地区及缓存换区修正](https://github.com/ken050210/vertex-streaming-anti-truncation/releases/tag/sillytavern-v0.22.2)，以及之前版本的区域兜底和流读取诊断。
 
 ## 验收
 
