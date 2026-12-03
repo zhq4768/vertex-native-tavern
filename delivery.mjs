@@ -1,0 +1,123 @@
+export const builtinTool = "vertex_deliver_text";
+export const toolNamePattern = /^[A-Za-z_][\w.:-]{0,63}$/;
+export const tagNamePattern = /^[A-Za-z_][\w.:~\x2d]{0,63}$/;
+const isObject = value => value !== null && typeof value === "object" && !Array.isArray(value);
+const maxResponseBytes = 32 * 1024 * 1024;
+
+export function deliveryMode(settings) {
+  if (["off", "stream", "buffer"].includes(settings.mode)) return settings.mode;
+  return settings.enabled ? "stream" : "off";
+}
+
+export function stopUsageMode(settings) {
+  if (["immediate", "brief", "complete"].includes(settings.stopUsage)) return settings.stopUsage;
+  return settings.waitForStopUsage ? "complete" : "immediate";
+}
+
+export function chooseTool(body, added, settings) {
+  const selection = settings.toolMode || "builtin";
+  const selectedName = { builtin: builtinTool, response_body: "response_body", soliumbra: "soliumbra_reply" }[selection]
+    ?? settings.customTool?.trim();
+  if (!toolNamePattern.test(selectedName ?? "")) return null;
+  const openai = body.tools ?? [];
+  const google = added.tools ?? [];
+  if (!Array.isArray(openai) || !Array.isArray(google) || (openai.length && google.length)) return null;
+  if (openai.some(tool => tool?.type !== "function" || !tool.function) ||
+      google.some(tool => Object.keys(tool ?? {}).length !== 1 ||
+        !Array.isArray(tool?.functionDeclarations) || !tool.functionDeclarations.length)) return null;
+  const declarations = [...openai.map(tool => tool.function), ...google.flatMap(tool => tool.functionDeclarations)];
+  if (declarations.length > 1 || (declarations.length && (selection === "builtin" || declarations[0]?.name !== selectedName))) return null;
+  if (!declarations.length && !["builtin", "response_body"].includes(selection)) return null;
+  const choice = body.tool_choice;
+  if ((choice === "none" && declarations.length) || (choice != null && !["auto", "required", "none"].includes(choice) &&
+      choice?.function?.name !== selectedName)) return null;
+  const nativeConfig = added.toolConfig ?? added.tool_config ?? body.toolConfig;
+  if (nativeConfig) {
+    const config = nativeConfig.functionCallingConfig;
+    if (!config || ![undefined, "AUTO", "ANY"].includes(config.mode) ||
+        (config.allowedFunctionNames?.length && !config.allowedFunctionNames.includes(selectedName))) return null;
+  }
+  const input = declarations[0];
+  const schema = input?.parametersJsonSchema ?? input?.parameters ?? {
+    type: "OBJECT", properties: { content: { type: "STRING" } }, required: ["content"],
+  };
+  if (!isObject(schema) || String(schema.type).toLowerCase() !== "object" || !isObject(schema.properties) || !Array.isArray(schema.required)) return null;
+  const keys = Object.keys(schema.properties);
+  if (!keys.length || keys.some(key => !/^[A-Za-z_][\w-]{0,63}$/.test(key) || typeof schema.properties[key] !== "object" ||
+    String(schema.properties[key]?.type).toLowerCase() !== "string") || schema.required.some(key => !keys.includes(key))) return null;
+  if (selection === "soliumbra") {
+    if (keys.length < 2 || !schema.required.length) return null;
+  } else if (keys.length !== 1 || keys[0] !== "content" || !schema.required.includes("content")) return null;
+  const description = input?.description ?? "Deliver the visible reply.";
+  // A full-restructure helper can store the complete prompt in this field.
+  if (typeof description !== "string" || new TextEncoder().encode(description).length > 512) return null;
+  const parametersJsonSchema = {
+    ...schema, type: "object", properties: Object.fromEntries(keys.map(key => [key, { ...schema.properties[key], type: "string" }])),
+  };
+  return input ? { name: selectedName, description, parametersJsonSchema } : { name: selectedName, description, parameters: schema };
+}
+
+export function formatUsage(raw) {
+  if (!isObject(raw)) return {};
+  return Object.fromEntries(Object.entries({ promptTokens: raw.promptTokenCount, cachedTokens: raw.cachedContentTokenCount,
+    outputTokens: raw.candidatesTokenCount, thoughtTokens: raw.thoughtsTokenCount, totalTokens: raw.totalTokenCount })
+    .filter(([, value]) => Number.isSafeInteger(value) && value >= 0));
+}
+
+export function usageSummary(segments) {
+  const fields = ["promptTokens", "cachedTokens", "outputTokens", "thoughtTokens", "totalTokens"];
+  const totals = Object.fromEntries(fields.flatMap(field => {
+    const values = segments.map(item => item[field]).filter(value => value !== undefined);
+    return values.length ? [[field, values.reduce((sum, value) => sum + value, 0)]] : [];
+  }));
+  return { ...totals, visibleChars: segments.reduce((sum, item) => sum + item.visibleChars, 0),
+    reportedSegments: segments.filter(item => item.totalTokens !== undefined || item.outputTokens !== undefined).length };
+}
+
+export async function bufferReply(response, clientStream, signal) {
+  if (!response.ok || !response.body || !response.headers.get("content-type")?.includes("text/event-stream")) return response;
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  const parts = [];
+  let pending = "", bytes = 0, finishReason, usageMetadata, error, promptFeedback, done = false;
+  try {
+    for (let chunk; !(chunk = await reader.read()).done;) {
+      bytes += chunk.value.byteLength;
+      if (bytes > maxResponseBytes) throw new Error("缓冲回复超过 32 MiB");
+      pending += decoder.decode(chunk.value, { stream: true });
+      let end;
+      while ((end = pending.indexOf("\n\n")) >= 0) {
+        const text = pending.slice(0, end);
+        pending = pending.slice(end + 2);
+        if (!text.startsWith("data: ")) continue;
+        if (text === "data: [DONE]") { done = true; continue; }
+        const data = JSON.parse(text.slice(6));
+        error ??= data.error;
+        promptFeedback ??= data.promptFeedback;
+        usageMetadata = data.usageMetadata ?? usageMetadata;
+        const candidate = data.candidates?.[0];
+        if (candidate?.finishReason) finishReason = candidate.finishReason;
+        parts.push(...(candidate?.content?.parts ?? []));
+      }
+    }
+    if (!error && !promptFeedback?.blockReason && (!done || !finishReason)) throw new Error("缓冲回复缺少结束状态");
+  } catch (cause) {
+    await reader.cancel().catch(() => {});
+    error = { code: "vertex_text_transport", message: cause.message };
+  } finally { reader.releaseLock(); }
+  signal?.throwIfAborted();
+  const content = { role: "model", parts };
+  const successful = { candidates: [{ index: 0, content, finishReason }], usageMetadata };
+  const data = error ? { error } : promptFeedback?.blockReason ? { promptFeedback } : successful;
+  const headers = new Headers(response.headers);
+  if (clientStream) {
+    return new Response(`data: ${JSON.stringify(data)}\n\ndata: [DONE]\n\n`, { headers });
+  }
+  headers.set("content-type", "application/json; charset=utf-8");
+  const openaiFinish = finishReason === "STOP" ? "stop" : finishReason === "MAX_TOKENS" ? "length" : "content_filter";
+  const json = data === successful ? { ...successful, responseContent: content, choices: [{ index: 0,
+    message: { role: "assistant", content: parts.filter(part => !part.thought).map(part => part.text ?? "").join(""),
+      reasoning_content: parts.filter(part => part.thought).map(part => part.text ?? "").join("") },
+    finish_reason: openaiFinish }] } : data;
+  return new Response(JSON.stringify(json), { status: error ? 502 : (promptFeedback?.blockReason ? 400 : 200), headers });
+}

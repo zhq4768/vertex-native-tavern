@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { prepareNativeRequest, restoreNativeStream, tagRule, vertexFetch } from "./transport.mjs";
+import { encodeInput } from "./input.mjs";
 
 const origin = "http://127.0.0.1:8000";
 const route = "/api/backends/chat-completions/generate";
@@ -30,7 +31,7 @@ test("request keeps budgets and unrelated additional settings", () => {
 });
 
 test("unsupported requests pass through without changing the request", async () => {
-  for (const addition of [{ reverse_proxy: "https://relay.invalid" }, { stream: false },
+  for (const addition of [{ reverse_proxy: "https://relay.invalid" }, { type: "quiet", stream: false },
     { tools: [{ type: "function" }] }, { custom_include_body: "toolConfig: any" },
     { enable_web_search: true, tools: [{ type: "function", function: { name: "lookup" } }] },
     { messages: [{ role: "assistant", native: { gemini: { content: { parts: [
@@ -436,12 +437,178 @@ test("recent-request diagnostics report attempts and first text without recordin
   assert.equal(record.outcome, "finished");
   assert.equal(record.finishReason, "STOP");
   assert.ok(Number.isInteger(record.firstTextMs));
-  assert.deepEqual(record.events.map(item => item.stage), ["request", "http", "upstream-error", "retry", "request", "http", "text", "end"]);
+  assert.deepEqual(record.events.map(item => item.stage), ["request", "http", "upstream-error", "retry", "request", "http", "text", "segment-finish", "end"]);
   assert.deepEqual(record.events.filter(item => item.stage === "retry").map(({ status, attempt, waitMs }) => [status, attempt, waitMs]), [[429, 1, 0]]);
   assert.doesNotMatch(JSON.stringify(reports), /private|Bearer/);
   await run({ ...request, enable_web_search: true });
   assert.equal(reports.at(-1).outcome, "native-passthrough");
   assert.equal(reports.at(-1).request, 2);
+});
+
+const send = (fetch, payload) => fetch(route, { method: "POST", body: JSON.stringify(payload) });
+const named = (name, args, willContinue = false) => ({ functionCall: { name, args, willContinue } });
+const schema = (properties, required = Object.keys(properties)) => ({ type: "OBJECT", properties, required });
+const stringField = { type: "STRING" };
+const helper = { functionDeclarations: [{ name: "response_body", description: "Return visible text.",
+  parameters: schema({ content: stringField }) }] };
+
+test("buffered mode keeps native transport and withholds a long answer until it is complete", async () => {
+  let complete, started;
+  const go = new Promise(resolve => { complete = resolve; });
+  const sent = new Promise(resolve => { started = resolve; });
+  const wrap = vertexFetch(async (_, init) => {
+    const payload = JSON.parse(init.body);
+    assert.equal(payload.stream, true);
+    assert.equal(JSON.parse(payload.custom_include_body).toolConfig.functionCallingConfig.streamFunctionCallArguments, false);
+    const encoder = new TextEncoder();
+    return new Response(new ReadableStream({ async start(controller) {
+      controller.enqueue(encoder.encode(encode(frame([tool("Opening. ", true)]))));
+      started();
+      await go;
+      controller.enqueue(encoder.encode(encode(frame([tool("Complete.", false)], "STOP"))));
+      controller.close();
+    } }), { headers: { "content-type": "text/event-stream" } });
+  }, () => ({ mode: "buffer" }), undefined, origin);
+  let returned = false;
+  const result = send(wrap, { ...request, max_tokens: 8192 }).then(response => { returned = true; return response; });
+  await sent;
+  assert.equal(returned, false);
+  complete();
+  const response = await result;
+  assert.equal(visible(await response.text()), "Opening. Complete.");
+});
+
+test("the native JSON caller gets validated complete content and failures never look successful", async () => {
+  const ok = vertexFetch(async () => upstream(frame([tool("正文完整。", false)], "STOP"),
+    { usageMetadata: { totalTokenCount: 17 } }), () => ({ mode: "stream" }), undefined, origin);
+  const payload = { ...request, max_tokens: 8192, stream: false };
+  const result = await send(ok, payload);
+  assert.match(result.headers.get("content-type"), /json/);
+  const json = await result.json();
+  assert.equal(json.responseContent.parts[0].text, "正文完整。");
+  assert.equal(json.usageMetadata.totalTokenCount, 17);
+  const bad = vertexFetch(async () => upstream(frame([tool("Incomplete", true)])), () => ({ mode: "buffer" }), undefined, origin);
+  const failure = await send(bad, payload);
+  assert.equal(failure.status, 502);
+  assert.match((await failure.json()).error.message, /结束状态/);
+});
+
+test("response_body compatibility consumes only the explicitly enabled helper tool", async () => {
+  let outbound;
+  const reply = "开头。<天气>晴</天气>正文<状态>稳定</状态><记忆>记录</记忆>";
+  const wrapped = vertexFetch(async (_, init) => {
+    outbound = JSON.parse(init.body);
+    return upstream(frame([named("response_body", { content: reply })], "STOP"));
+  }, () => ({ mode: "stream", toolMode: "response_body" }), undefined, origin);
+  const payload = { ...request, max_tokens: 8192, custom_include_body: JSON.stringify({ tools: [helper],
+    toolConfig: { functionCallingConfig: { mode: "ANY", allowedFunctionNames: ["response_body"] } } }) };
+  assert.equal(prepareNativeRequest(payload, config), null);
+  assert.equal(visible(await (await send(wrapped, payload)).text()), reply);
+  const added = JSON.parse(outbound.custom_include_body);
+  assert.equal(added.tools[0].functionDeclarations[0].name, "response_body");
+  assert.deepEqual(added.toolConfig.functionCallingConfig.allowedFunctionNames, ["response_body"]);
+  assert.equal(prepareNativeRequest({ ...payload, tools: [{ type: "function", function: { name: "lookup" } }] },
+    { mode: "stream", toolMode: "response_body" }), null);
+  const oversized = { ...helper.functionDeclarations[0], description: "对话历史".repeat(300) };
+  assert.equal(prepareNativeRequest({ ...payload, custom_include_body: { tools: [{ functionDeclarations: [oversized] }] } },
+    { mode: "stream", toolMode: "response_body" }), null);
+  const full = { ...oversized, description: "以下是创作的详细内容说明：\n" + oversized.description };
+  const rejected = await send(wrapped, { ...payload, custom_include_body: { tools: [{ functionDeclarations: [full] }] } });
+  assert.equal(rejected.status, 400);
+  assert.equal((await rejected.json()).error.code, "response_body_full_mode");
+});
+
+test("preset multi-field delivery checks required fields and uses declared order", async () => {
+  const declaration = { type: "function", function: { name: "soliumbra_reply", parameters: {
+    ...schema({ plan: stringField, body: stringField, summary: stringField }), propertyOrdering: ["plan", "body", "summary"],
+  } } };
+  const payload = { ...request, max_tokens: 90000, tools: [declaration] };
+  const settings = { mode: "stream", toolMode: "soliumbra" };
+  const good = vertexFetch(async (_, init) => {
+    assert.equal(JSON.parse(init.body).max_tokens, 65536);
+    return upstream(frame([named("soliumbra_reply", { summary: "记忆", body: "正文", plan: "规划" })], "STOP"));
+  }, () => settings, undefined, origin);
+  assert.equal(visible(await (await send(good, payload)).text()), "规划\n\n正文\n\n记忆");
+  const incomplete = vertexFetch(async () => upstream(frame([named("soliumbra_reply", { plan: "规划", body: "正文" })], "STOP")),
+    () => settings, undefined, origin);
+  const text = await (await send(incomplete, payload)).text();
+  assert.match(text, /缺少必填栏目/);
+  assert.equal(visible(text), "");
+  const skipped = vertexFetch(async () => upstream(frame([{ text: "裸正文" }], "STOP")),
+    () => settings, undefined, origin);
+  const rejected = await (await send(skipped, payload)).text();
+  assert.match(rejected, /缺少必填栏目/);
+  assert.equal(visible(rejected), "");
+});
+
+test("manual Continue keeps the existing reply and strips a replayed prefix", async () => {
+  const earlier = "Earlier chapters remain anchored in the original assistant message. The weather panel stays at the top.";
+  const suffix = " Fresh words, status and memory.";
+  const wrapped = vertexFetch(async (_, init) => {
+    const payload = JSON.parse(init.body);
+    assert.equal(payload.type, "continue");
+    assert.equal(payload.messages[1].content, earlier);
+    assert.match(payload.messages.at(-1).content, /only the new suffix/);
+    return upstream(frame([tool(earlier.slice(0, 32), true)]), frame([tool(earlier.slice(32) + suffix, false)], "STOP"));
+  }, () => ({ mode: "stream" }), undefined, origin);
+  const response = await send(wrapped, { ...request, max_tokens: 8192, type: "continue",
+    messages: [...request.messages, { role: "assistant", content: earlier }] });
+  assert.equal(visible(await response.text()), suffix);
+});
+
+test("diagnostics sum reported segment usage and preserve missing data alongside visible characters", async () => {
+  let calls = 0, report;
+  const wrapped = vertexFetch(async (_, init) => {
+    const { max_tokens } = JSON.parse(init.body);
+    assert.equal(max_tokens, 20000);
+    if (++calls === 1) return upstream(frame([tool("前段🙂。", true)], "MAX_TOKENS"));
+    return upstream(frame([tool("后段。", false)], "STOP"), { usageMetadata: {
+      promptTokenCount: 100, candidatesTokenCount: 4, thoughtsTokenCount: 2, totalTokenCount: 106,
+    } });
+  }, () => ({ mode: "stream", segmentTokens: 20000 }), undefined, origin, record => { report = record; });
+  assert.equal(visible(await (await send(wrapped, request)).text()), "前段🙂。后段。");
+  assert.deepEqual(report.segments.map(s => [s.outputBudget, s.finishReason, s.visibleChars, s.totalTokens]),
+    [[20000, "MAX_TOKENS", 4, undefined], [20000, "STOP", 3, 106]]);
+  assert.deepEqual(report.totals, { visibleChars: 7, reportedSegments: 1, promptTokens: 100, outputTokens: 4, thoughtTokens: 2, totalTokens: 106 });
+});
+
+test("brief usage mode can receive accounting but cancels a stalled hidden tail", async () => {
+  const settings = { tag: "end", count: 1, stopUsage: "brief" };
+  const closed = await restoreNativeStream(upstream(frame([tool("<end>ok</end>hidden", true)]),
+    { usageMetadata: { totalTokenCount: 17 } }), settings).text();
+  assert.equal(visible(closed), "<end>ok</end>");
+  assert.match(closed, /totalTokenCount/);
+  let cancelled = false;
+  const slow = new Response(new ReadableStream({
+    start(controller) { controller.enqueue(new TextEncoder().encode(encode(frame([tool("<end>ok</end>", true)])))); },
+    cancel() { cancelled = true; },
+  }), { headers: { "content-type": "text/event-stream" } });
+  assert.equal(visible(await restoreNativeStream(slow, settings).text()), "<end>ok</end>");
+  assert.equal(cancelled, true);
+});
+
+test("input encoding modifies only an exact current user message, and auto may keep the original", async () => {
+  const body = { messages: [{ role: "system", content: "记忆表格" }, { role: "assistant", content: "上回正文" },
+    { role: "user", content: "你好，你好。<tag>世界</tag>" }] };
+  const raw = body.messages.at(-1).content;
+  for (const inputEncoding of ["unicode", "alternate", "table", "gbk"]) {
+    const encoded = await encodeInput(body, { inputEncoding }, raw);
+    assert.equal(encoded.format, inputEncoding);
+    assert.notEqual(encoded.body.messages.at(-1).content, raw);
+    assert.match(encoded.body.messages.at(-1).content, /<tag>/);
+    assert.deepEqual(encoded.body.messages.slice(0, -1), body.messages.slice(0, -1));
+  }
+  assert.equal((await encodeInput(body, { inputEncoding: "unicode" }, "找不到原文")).body, body);
+  assert.equal((await encodeInput(body, { inputEncoding: "auto" }, raw, text => text.length)).body, body);
+  const automatic = await encodeInput(body, { inputEncoding: "auto" }, raw, text => text.includes("[VTX:GBK]") ? 10 : 20);
+  assert.equal(automatic.format, "gbk");
+  const history = [...body.messages, { role: "assistant", content: "尚未发送的旧楼" }];
+  for (const inputScope of ["recent", "chat"]) {
+    const result = await encodeInput(body, { inputEncoding: "unicode", inputScope }, raw, undefined, undefined, history);
+    assert.equal(result.encodedMessages, 2);
+    assert.equal(result.body.messages[0].content, "记忆表格");
+    assert.notEqual(result.body.messages[1].content, "上回正文");
+  }
 });
 
 test("missing terminal, unresolved continuation and malformed call remain errors", async () => {

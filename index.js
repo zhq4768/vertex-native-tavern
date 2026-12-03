@@ -1,142 +1,239 @@
+import { deliveryMode, stopUsageMode, tagNamePattern, toolNamePattern } from "./delivery.mjs";
 import { parseFallbackRegions, resumeRetryDefaults, vertexFetch } from "./transport.mjs";
 
-const key = "vertex-native-text-transport";
+const id = "vertex-native-text-transport";
+const version = "1.0.0";
 const context = globalThis.SillyTavern?.getContext?.();
-const registered = Symbol.for(key);
+const registered = Symbol.for(id);
+const num = new Intl.NumberFormat("zh-CN");
+const node = (tag, className, text) => {
+  const element = document.createElement(tag);
+  if (className) element.className = className;
+  if (text !== undefined) element.textContent = text;
+  return element;
+};
+const modes = [["off", "关闭 · 普通 Vertex"], ["stream", "流式抗截断"], ["buffer", "非流式抗截断"]];
+const tools = [["builtin", "内置正文工具"], ["response_body", "酒馆助手 response_body"],
+  ["custom", "指定单字段工具"], ["soliumbra", "小猫 soliumbra_reply · 多字段"]];
+const encodings = [["off", "关闭 · 原文"], ["unicode", "Unicode"], ["alternate", "隔字 Unicode"],
+  ["table", "高频字表"], ["gbk", "GBK 十六进制"], ["auto", "自动 · 按估算 token"]];
+const outcomes = { running: "进行中", finished: "已结束", "tag-stop": "标签截停", cancelled: "已取消",
+  "native-passthrough": "酒馆直通", blocked: "上游拦截", "upstream-error": "上游报错",
+  "stream-error": "流式错误", "http-error": "HTTP 错误", "network-error": "网络错误",
+  "non-stream-response": "收到非流式响应", "output-limit": "达到输出上限", "input-error": "输入格式需调整" };
 
-if (globalThis.__TAURITAVERN__ && context && !globalThis[registered]) {
+if (globalThis.__TAURITAVERN__ && context?.extensionSettings && !globalThis[registered]) {
   globalThis[registered] = true;
-  const readSettings = () => context.extensionSettings?.[key] || {};
-  let status;
-  const notify = text => { if (status?.isConnected) status.textContent = text; };
+  const readSettings = () => context.extensionSettings[id] || {};
   const recent = new Map();
-  let refreshRecent = () => {};
+  let status;
+  let refresh = () => {};
+  const notify = text => { if (status?.isConnected) status.textContent = text; };
+  const liveChat = () => globalThis.SillyTavern.getContext()?.chat ?? [];
   globalThis.fetch = vertexFetch(globalThis.fetch.bind(globalThis), readSettings, notify, location.origin, record => {
     recent.set(record.request, record);
     if (recent.size > 8) recent.delete(recent.keys().next().value);
-    refreshRecent();
+    refresh();
+  }, {
+    readInput: () => liveChat().findLast(message => message.is_user && !message.is_system)?.mes,
+    readHistory: () => liveChat().filter(message => !message.is_system && typeof message.mes === "string")
+      .map(message => ({ role: message.is_user ? "user" : "assistant", content: message.mes })),
+    countTokens: typeof context.getTextTokens === "function" && Number.isInteger(context.tokenizers?.GEMMA)
+      ? text => context.getTextTokens(context.tokenizers.GEMMA, text).length : undefined,
   });
 
   function mount() {
     const parent = document.getElementById("vertexai_form");
-    if (!parent || document.getElementById(key)) return;
+    if (!parent || document.getElementById(id)) return;
     const stored = readSettings();
-    const panel = document.createElement("details");
-    panel.id = key;
-    const title = document.createElement("summary");
-    title.textContent = "Vertex 原生正文传输";
-    panel.append(title);
+    const panel = node("details", "vnt-panel");
+    panel.id = id;
+    panel.open = deliveryMode(stored) !== "off";
+    const header = node("summary", "vnt-header");
+    const badge = node("small", "vnt-badge");
+    header.append(node("span", "vnt-title", "Vertex 原生正文传输"), badge);
+    const grid = node("div", "vnt-body");
+    panel.append(header, grid);
 
-    function field(label, type, initial, placeholder = "") {
-      const row = document.createElement("label");
-      row.style.display = "block";
-      const input = document.createElement("input");
-      input.type = type;
-      if (type === "checkbox") input.checked = initial === true;
-      else input.value = initial ?? "";
-      input.placeholder = placeholder;
-      if (type !== "checkbox") input.className = "text_pole";
-      row.append(label, input);
-      panel.append(row);
+    function group(title, description, fold = false) {
+      const card = node(fold ? "details" : "section", "vnt-group");
+      card.append(node(fold ? "summary" : "h3", "vnt-group-title", title));
+      const body = node("div", "vnt-group-body");
+      if (description) body.append(node("p", "vnt-description", description));
+      const fields = node("div", "vnt-grid");
+      body.append(fields);
+      card.append(body);
+      grid.append(card);
+      return fields;
+    }
+
+    function field(container, title, value, options = {}) {
+      const label = node("label", options.wide ? "vnt-field vnt-wide" : "vnt-field");
+      label.append(node("span", "vnt-label", title));
+      const input = node(options.choices ? "select" : "input", "text_pole");
+      if (options.choices) {
+        for (const [key, text] of options.choices) {
+          const option = node("option", "", text);
+          option.value = key;
+          input.append(option);
+        }
+      } else {
+        input.type = options.min === undefined ? "text" : "number";
+        input.placeholder = options.placeholder ?? "";
+        if (input.type === "number") {
+          input.min = options.min;
+          input.max = options.max;
+          input.step = 1;
+          input.required = true;
+        } else input.spellcheck = false;
+      }
+      input.value = value ?? "";
+      label.append(input);
+      container.append(label);
       return input;
     }
-    const enabled = field("启用抗截断传输", "checkbox", stored.enabled);
-    const model = field("只用于指定模型", "text", stored.model, "留空适用于兼容模型");
-    const tag = field("截停标签", "text", stored.tag, "留空关闭");
-    const count = field("完整标签对次数", "number", stored.count ?? 1);
-    count.min = "1";
-    count.max = "999";
-    count.step = "1";
-    const exempt = field("豁免标签", "text", stored.exempt, "可留空");
-    const waitForStopUsage = field("截停后等 Google 结束并回报用量（后续仍可能计费）", "checkbox", stored.waitForStopUsage);
-    const retryCount = field("每段重试次数（0 次关闭）", "number", stored.retryCount ?? resumeRetryDefaults.retryCount);
-    const retrySeconds = field("首次重试间隔（秒）", "number", stored.retrySeconds ?? resumeRetryDefaults.retrySeconds);
-    for (const [input, maximum] of [[retryCount, "20"], [retrySeconds, "300"]]) {
-      input.min = "0";
-      input.max = maximum;
-      input.step = "1";
-      input.required = true;
-    }
-    const fallbackRegions = field("服务账号 429 备用区域", "text", stored.fallbackRegions, "留空关闭，最多两个，以逗号分隔");
-    status = document.createElement("small");
-    status.setAttribute("role", "status");
-    status.textContent = "适用于原生 Vertex 真流式文本。最大回复超过 65,536 tokens 时启用分段续写。";
-    panel.append(status);
 
-    const diagnostics = document.createElement("details");
-    const diagnosticsTitle = document.createElement("summary");
-    diagnosticsTitle.textContent = "最近请求";
-    const requestList = document.createElement("select");
-    requestList.setAttribute("aria-label", "选择要查看的 Vertex 请求");
-    const log = document.createElement("pre");
-    log.style.whiteSpace = "pre-wrap";
-    const copy = document.createElement("button");
+    const transport = group("正文交付", "流式档边生成边显示，非流式档检查后整段交付。手动继续只交付后缀。");
+    const mode = field(transport, "抗截断模式", deliveryMode(stored), { choices: modes, wide: true });
+    const toolMode = field(transport, "正文工具兼容", stored.toolMode ?? "builtin", { choices: tools });
+    const model = field(transport, "指定模型", stored.model, { placeholder: "留空用于兼容模型" });
+    const toolHint = node("small", "vnt-description vnt-wide");
+    transport.append(toolHint);
+    const custom = field(transport, "预设工具名", stored.customTool, { placeholder: "例如 game_content", wide: true });
+
+    const stop = group("截停与用量", "结束标签之后的内容不会交付。若本轮需要表格摘要，截停设在摘要之后。", true);
+    const tag = field(stop, "截停标签", stored.tag, { placeholder: "留空关闭" });
+    const count = field(stop, "完整标签对", stored.count ?? 1, { min: 1, max: 999 });
+    const exempt = field(stop, "豁免标签", stored.exempt, { placeholder: "可选" });
+    const stopUsage = field(stop, "截停后等待用量", stopUsageMode(stored), { choices: [
+      ["immediate", "立即断开"], ["brief", "最多等 250 毫秒"], ["complete", "等待 Google 完成"],
+    ] });
+
+    const routing = group("长文与恢复", "429 可尝试备用区。显式缓存请求固定原区。重试次数设为 0 可关闭重试。", true);
+    const segmentTokens = field(routing, "续写单段预算", stored.segmentTokens ?? 32768, { min: 1024, max: 65536 });
+    const retryCount = field(routing, "每段重试次数", stored.retryCount ?? resumeRetryDefaults.retryCount, { min: 0, max: 20 });
+    const retrySeconds = field(routing, "首次重试间隔（秒）", stored.retrySeconds ?? resumeRetryDefaults.retrySeconds, { min: 0, max: 300 });
+    const fallbackRegions = field(routing, "429 备用区域", stored.fallbackRegions, { placeholder: "最多两个，例如 us, eu" });
+
+    const input = group("输入转码", "实验功能。只处理能和酒馆原楼层逐字匹配的文本。自动档也会比较原文。", true);
+    const encoding = field(input, "转码方式", stored.inputEncoding ?? "off", { choices: encodings });
+    const inputScope = field(input, "转码范围", stored.inputScope ?? "current", { choices: [
+      ["current", "本轮用户输入"], ["recent", "本轮输入＋最近两条 AI 楼层"], ["chat", "可核验的聊天楼层"],
+    ] });
+    status = node("small", "vnt-status", "设置自动保存");
+    status.setAttribute("role", "status");
+    grid.append(status);
+
+    const diagnostics = node("details", "vnt-group vnt-diagnostics");
+    diagnostics.append(node("summary", "vnt-group-title", "最近请求"));
+    const diagnosticBody = node("div", "vnt-group-body");
+    const bar = node("div", "vnt-actions");
+    const requests = node("select", "text_pole");
+    requests.setAttribute("aria-label", "选择 Vertex 请求");
+    const summary = node("div", "vnt-diagnostic-summary");
+    const raw = node("details", "vnt-raw");
+    const log = node("pre", "vnt-log");
+    raw.append(node("summary", "", "查看诊断详情"), log);
+    const copy = node("button", "menu_button", "复制诊断");
     copy.type = "button";
-    copy.textContent = "复制诊断";
-    const outcomeLabels = {
-      running: "进行中", finished: "已结束", "tag-stop": "标签截停", cancelled: "已取消",
-      "native-passthrough": "原生直通", blocked: "上游拦截", "upstream-error": "上游报错",
-      "stream-error": "流式错误", "http-error": "HTTP 错误", "network-error": "网络错误",
-      "non-stream-response": "收到非流式响应",
-    };
+    bar.append(requests, copy);
+    diagnosticBody.append(bar, summary, raw);
+    diagnostics.append(diagnosticBody);
+    grid.append(diagnostics);
+
     let pinned;
     function showRecord() {
-      const record = recent.get(Number(requestList.value));
-      log.textContent = record ? JSON.stringify({ extensionVersion: "0.1.11", ...record }, null, 2) : "暂无请求";
+      const record = recent.get(Number(requests.value));
+      summary.replaceChildren();
+      log.textContent = record ? JSON.stringify({ extensionVersion: version, ...record }, null, 2) : "暂无请求";
       copy.disabled = !record;
+      if (!record) {
+        summary.append(node("p", "vnt-description", "下一次 Vertex 请求会显示在这里。"));
+        return;
+      }
+      for (const [label, value] of [
+        ["状态", outcomes[record.outcome] ?? record.outcome],
+        ["首段正文", record.firstTextMs == null ? "—" : (record.firstTextMs / 1000).toFixed(1) + " 秒"],
+        ["正文字符", record.totals ? num.format(record.totals.visibleChars) : "—"],
+        ["已回传 token", record.totals?.totalTokens == null ? "—" : num.format(record.totals.totalTokens)],
+      ]) {
+        const metric = node("div", "vnt-metric");
+        metric.append(node("small", "vnt-description", label), node("strong", "", value));
+        summary.append(metric);
+      }
+      for (const line of record.segments) {
+        const amount = (label, value) => value == null ? "" : label + " " + num.format(value);
+        const counts = [amount("输入", line.promptTokens), amount("缓存", line.cachedTokens), amount("思考", line.thoughtTokens),
+          amount("正文", line.outputTokens)].filter(Boolean).join(" · ");
+        const label = ["第 " + line.segment + " 段", line.finishReason ?? "未获结束码", num.format(line.visibleChars) + " 字符",
+          counts || "未回传数字用量"].join(" · ");
+        summary.append(node("small", "vnt-segment-line", label));
+      }
     }
-    refreshRecent = () => {
+    refresh = () => {
       if (!diagnostics.open) return;
-      requestList.replaceChildren(...[...recent.values()].reverse().map(record => {
-        const option = document.createElement("option");
+      requests.replaceChildren(...[...recent.values()].reverse().map(record => {
+        const option = node("option", "", "#" + record.request + " · " + (outcomes[record.outcome] ?? record.outcome));
         option.value = record.request;
-        option.textContent = `请求 #${record.request} · ${outcomeLabels[record.outcome]}`;
         return option;
       }));
-      if (recent.has(pinned)) requestList.value = pinned;
+      if (recent.has(pinned)) requests.value = pinned;
       showRecord();
     };
-    diagnostics.addEventListener("toggle", refreshRecent);
-    requestList.addEventListener("change", () => { pinned = Number(requestList.value); showRecord(); });
+    diagnostics.addEventListener("toggle", refresh);
+    requests.addEventListener("change", () => { pinned = Number(requests.value); showRecord(); });
     copy.addEventListener("click", async () => {
       try {
         await navigator.clipboard.writeText(log.textContent);
-        notify("Vertex 请求诊断已复制");
-      } catch {
-        notify("系统未允许复制，请选中诊断文字手动复制");
-      }
+        notify("诊断已复制");
+      } catch { notify("无法访问剪贴板，请展开诊断后手动复制"); }
     });
-    diagnostics.append(diagnosticsTitle, requestList, copy, log);
-    panel.append(diagnostics);
 
+    function updateSummary() {
+      badge.textContent = modes.find(([key]) => key === mode.value)?.[1] ?? "关闭";
+      panel.dataset.mode = mode.value;
+      custom.parentElement.hidden = toolMode.value !== "custom";
+      inputScope.disabled = encoding.value === "off";
+      toolHint.textContent = ({
+        response_body: "接管纯正文工具。酒馆助手请使用「输出防截断」格式。",
+        soliumbra: "按预设字段顺序交付各栏目。依赖工具回调的预设请使用酒馆原生路径。",
+        custom: "要求预设本轮已声明同名工具，且只有一个必填字符串 content。",
+      })[toolMode.value] ?? "";
+      toolHint.hidden = !toolHint.textContent;
+    }
+    updateSummary();
     panel.addEventListener("change", event => {
       if (diagnostics.contains(event.target)) return;
-      const settings = { enabled: enabled.checked, model: model.value.trim(), tag: tag.value.trim(),
-        count: count.valueAsNumber, exempt: exempt.value.trim(),
-        waitForStopUsage: waitForStopUsage.checked,
-        retryCount: retryCount.valueAsNumber, retrySeconds: retrySeconds.valueAsNumber,
-        fallbackRegions: fallbackRegions.value.trim() };
-      if (!retryCount.validity.valid || !retrySeconds.validity.valid) {
-        notify("重试次数可填 0–20，间隔可填 0–300 秒，均填整数。");
+      updateSummary();
+      if (![count, retryCount, retrySeconds, segmentTokens].every(field => field.validity.valid)) {
+        notify("请按字段范围填写整数");
         return;
       }
-      if (!parseFallbackRegions(settings.fallbackRegions)) {
-        notify("请填写最多两个 Vertex 区域代码，并以逗号分隔。");
+      if (!parseFallbackRegions(fallbackRegions.value)) {
+        notify("请填写最多两个合法的 Vertex 区域代码");
         return;
       }
-      const name = /^[A-Za-z_][A-Za-z0-9_.:\x2d]{0,63}$/;
-      if (settings.tag && (!name.test(settings.tag) || (settings.exempt &&
-          (!name.test(settings.exempt) || settings.exempt === settings.tag)) ||
-          !Number.isInteger(settings.count) || settings.count < 1 || settings.count > 999)) {
-        notify("填写合法标签名和 1–999 的完整次数。豁免标签须与截停标签不同。");
+      if (toolMode.value === "custom" && !toolNamePattern.test(custom.value.trim())) {
+        notify("请填写合法的预设工具名");
         return;
       }
-      context.extensionSettings[key] = settings;
+      const stopTag = tag.value.trim(), exemptTag = exempt.value.trim();
+      if (stopTag && (!tagNamePattern.test(stopTag) || (exemptTag && (!tagNamePattern.test(exemptTag) || exemptTag === stopTag)))) {
+        notify("截停和豁免标签必须是不同的合法标签");
+        return;
+      }
+      context.extensionSettings[id] = {
+        mode: mode.value, toolMode: toolMode.value, customTool: custom.value.trim(), model: model.value.trim(),
+        tag: stopTag, count: count.valueAsNumber, exempt: exemptTag, stopUsage: stopUsage.value,
+        segmentTokens: segmentTokens.valueAsNumber, retryCount: retryCount.valueAsNumber, retrySeconds: retrySeconds.valueAsNumber,
+        fallbackRegions: fallbackRegions.value.trim(), inputEncoding: encoding.value, inputScope: inputScope.value,
+      };
       context.saveSettingsDebounced?.();
-      notify("设置已保存。");
+      notify("设置已保存，下一次请求生效");
     });
     parent.append(panel);
   }
+
   const events = context.eventTypes ?? context.event_types;
   const ready = events?.APP_READY ?? events?.APP_INITIALIZED;
   if (ready) context.eventSource?.on(ready, mount);
