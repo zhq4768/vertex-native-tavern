@@ -191,6 +191,13 @@ export function tagRule(settings) {
   };
 }
 
+class StreamProtocolError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.code = code;
+  }
+}
+
 function createDecoder(settings, delivery = {}) {
   const cut = tagRule(settings);
   const name = delivery.name ?? builtinTool;
@@ -283,10 +290,8 @@ function createDecoder(settings, delivery = {}) {
             incompleteArgs = call.willContinue === true;
           } else {
             text = pieces.map(arg => typeof arg.stringValue === "string" ? arg.stringValue : "").join("");
-            const lastPiece = pieces.at(-1);
-            const more = call.willContinue ?? lastPiece?.willContinue;
-            if (typeof more === "boolean") incompleteArgs = more;
-            else if (pieces.length) incompleteArgs = true;
+            // Vertex omits false continuation flags, including on the final empty call frame.
+            incompleteArgs = (call.willContinue ?? pieces.at(-1)?.willContinue) === true;
           }
           previous += text;
         } else if (typeof part.text === "string" && !part.thought) {
@@ -346,7 +351,12 @@ function createDecoder(settings, delivery = {}) {
       if (reason && reason !== "FINISH_REASON_UNSPECIFIED") {
         if (reason === "CONTINUATION") throw new Error("Google 要求续传；此版本的客户端扩展无法发起下一段");
         if (!terminal.has(reason)) throw new Error("上游生成未完成：" + reason);
-        if (reason === "STOP" && (!hasText || incompleteArgs)) throw new Error("结束时正文为空或函数参数未闭合");
+        if (reason === "STOP" && incompleteArgs) {
+          throw new StreamProtocolError("unfinished-function-call", "Google 已停止生成，但正文工具参数未闭合");
+        }
+        if (reason === "STOP" && !hasText) {
+          throw new StreamProtocolError("empty-reply", "Google 已停止生成，但没有收到可交付的正文");
+        }
         finish = reason;
       }
       return { data: { ...data, candidates: [{ ...candidate, content: { ...candidate.content, parts } }] } };
@@ -360,7 +370,7 @@ function createDecoder(settings, delivery = {}) {
       replayOffset = 0;
     },
     complete() {
-      if (!finish) throw new Error("上游断流，缺少结束状态");
+      if (!finish) throw new StreamProtocolError("missing-finish-reason", "上游断流，缺少结束状态");
       return "Google 结束状态：" + finish;
     },
   };
@@ -568,7 +578,8 @@ export function restoreNativeStream(response, settings, notify = () => {}, conti
           return finishTagged(controller);
         }
         controller.enqueue(event({ error: { code: "vertex_text_transport", message: error.message } }));
-        await stop(controller, error.message, "stream-error", { finishReason: upstreamFinish });
+        const errorCode = error instanceof StreamProtocolError ? error.code : undefined;
+        await stop(controller, error.message, "stream-error", { finishReason: upstreamFinish, errorCode });
       }
     },
     cancel(reason) {

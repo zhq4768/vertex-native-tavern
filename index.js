@@ -2,7 +2,7 @@ import { deliveryMode, stopUsageMode, tagNamePattern, toolNamePattern } from "./
 import { parseFallbackRegions, resumeRetryDefaults, vertexFetch } from "./transport.mjs";
 
 const id = "vertex-native-text-transport";
-const version = "1.0.0";
+const version = "1.0.1";
 const context = globalThis.SillyTavern?.getContext?.();
 const registered = Symbol.for(id);
 const num = new Intl.NumberFormat("zh-CN");

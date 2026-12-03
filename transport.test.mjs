@@ -611,6 +611,61 @@ test("input encoding modifies only an exact current user message, and auto may k
   }
 });
 
+test("Vertex empty function-call terminator allows STOP and final usage to reach the client", async () => {
+  const usageMetadata = { promptTokenCount: 52, candidatesTokenCount: 32, totalTokenCount: 84 };
+  for (const name of ["vertex_deliver_text", "response_body"]) {
+    const records = [];
+    let calls = 0;
+    const wrapped = vertexFetch(async (_, init) => {
+      calls++;
+      assert.equal(JSON.parse(init.body).max_tokens, 65535);
+      const start = tool("前段", true);
+      start.functionCall.name = name;
+      return upstream(frame([start]), frame([{ functionCall: { partialArgs: [
+        { jsonPath: "$.content", stringValue: "完整。" },
+      ], willContinue: true } }]), frame([{ functionCall: {} }]),
+      { ...frame([{ text: "" }], "STOP"), usageMetadata }, "[DONE]");
+    }, () => ({ mode: "stream", segmentTokens: 65535, toolMode: name === "response_body" ? name : "builtin" }),
+    undefined, origin, record => records.push(record));
+    const output = await (await send(wrapped, request)).text();
+    assert.equal(visible(output), "前段完整。");
+    assert.match(output, /"finishReason":"STOP"/);
+    assert.match(output, /"totalTokenCount":84/);
+    assert.doesNotMatch(output, /"error"|"functionCall"/);
+    assert.equal(calls, 1);
+    assert.equal(records.at(-1).outcome, "finished");
+    assert.equal(records.at(-1).totals.visibleChars, 5);
+  }
+});
+
+test("a last argument chunk with omitted continuation flags completes the call", async () => {
+  const response = upstream(frame([tool("前段", true)]), frame([{ functionCall: { partialArgs: [
+    { jsonPath: "$.content", stringValue: "完成。" },
+  ] } }], "STOP"), "[DONE]");
+  const output = await restoreNativeStream(response, config).text();
+  assert.equal(visible(output), "前段完成。");
+  assert.match(output, /"finishReason":"STOP"/);
+  assert.doesNotMatch(output, /"error"/);
+});
+
+test("closed call without STOP and STOP without call closure report distinct failures", async () => {
+  const cases = [
+    { tail: [frame([{ functionCall: {} }])], outcome: "missing-finish-reason" },
+    { tail: [frame([{ text: "" }], "STOP")], outcome: "unfinished-function-call" },
+    { tail: [frame([{ functionCall: { willContinue: true } }], "STOP")], outcome: "unfinished-function-call" },
+  ];
+  for (const { tail, outcome } of cases) {
+    const records = [];
+    const wrapped = vertexFetch(async () => upstream(frame([tool("部分正文", true)]), ...tail),
+      () => config, undefined, origin, record => records.push(record));
+    const output = await (await send(wrapped, request)).text();
+    assert.equal(visible(output), "部分正文");
+    assert.match(output, /"error"/);
+    assert.equal(records.at(-1).outcome, "stream-error");
+    assert.equal(records.at(-1).errorCode, outcome);
+  }
+});
+
 test("missing terminal, unresolved continuation and malformed call remain errors", async () => {
   for (const reason of [undefined, "CONTINUATION", "MALFORMED_FUNCTION_CALL", "STOP"]) {
     const output = await restoreNativeStream(upstream(frame([tool("partial", true)], reason)), config).text();

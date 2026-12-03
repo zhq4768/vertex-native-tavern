@@ -1,4 +1,4 @@
-# Vertex 原生正文传输 1.0.0
+# Vertex 原生正文传输 1.0.1
 
 用于 TauriTavern 的 Google Vertex AI 原生连接。服务账号 JSON 保存在酒馆，网络请求、OAuth 和模型权限由 TauriTavern 后台处理。扩展在 WebView 收集和还原正文。
 
@@ -7,6 +7,8 @@
 在「扩展程序 → 安装扩展」填入本仓库 URL，分支留空。已有 Git 安装可以从扩展管理器更新，完成后重载酒馆。用 ZIP 安装时，把整个 vertex-native-tavern 目录解压到应用数据目录下的 default-user/extensions/，使 manifest.json 位于扩展目录根部。
 
 进入「API 连接 → Google Vertex AI → Vertex 原生正文传输」。旧版启用设置自动映射为流式，未启用保持关闭。一次只启用一个接管 Vertex 正文传输的抗截断扩展。
+
+1.0.1 识别 Vertex 流式函数参数的空结束帧。收到它后，随后到达的 STOP 和用量正常交付。最近请求的「查看诊断详情」会区分缺少生成结束码、函数参数未闭合和正文为空。
 
 ## 正文交付
 
