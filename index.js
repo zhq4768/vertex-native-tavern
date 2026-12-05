@@ -2,7 +2,7 @@ import { deliveryMode, stopUsageMode, tagNamePattern, toolNamePattern } from "./
 import { parseFallbackRegions, resumeRetryDefaults, vertexFetch } from "./transport.mjs";
 
 const id = "vertex-native-text-transport";
-const version = "1.0.2";
+const version = "1.0.3";
 const context = globalThis.SillyTavern?.getContext?.();
 const registered = Symbol.for(id);
 const num = new Intl.NumberFormat("zh-CN");
@@ -234,17 +234,22 @@ if (globalThis.__TAURITAVERN__ && context?.extensionSettings && !globalThis[regi
   }
 
   function mount() {
-    const form = document.getElementById("vertexai_form");
-    // The host can leave the form shell connected while parking its controls.
-    if (!form?.querySelector("#model_vertexai_select") || panel?.parentElement === form) return;
+    const source = document.getElementById("chat_completion_source");
+    if (source?.value !== "vertexai") {
+      panel?.remove();
+      return;
+    }
+    // The source selector stays outside the provider-specific subtree gates.
     panel ??= buildPanel();
-    form.append(panel);
+    if (source.nextElementSibling !== panel) source.after(panel);
   }
 
   const observer = new MutationObserver(mount);
   let observedDrawer;
   function watchDrawer() {
-    const drawer = document.getElementById("sys-settings-button") ?? document.getElementById("rm_api_block");
+    const connection = document.getElementById("rm_api_block");
+    const button = document.getElementById("sys-settings-button");
+    const drawer = button?.contains(connection) ? button : connection ?? button;
     if (drawer !== observedDrawer) {
       observer.disconnect();
       if (drawer) observer.observe(drawer, { childList: true, subtree: true });
@@ -258,6 +263,9 @@ if (globalThis.__TAURITAVERN__ && context?.extensionSettings && !globalThis[regi
   for (const event of [ready, events?.CHATCOMPLETION_SOURCE_CHANGED, events?.MAIN_API_CHANGED]) {
     if (event) context.eventSource?.on(event, watchDrawer);
   }
+  document.addEventListener("change", ({ target }) => {
+    if (target?.id === "chat_completion_source" || target?.id === "main_api") watchDrawer();
+  });
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", watchDrawer, { once: true });
   else watchDrawer();
 }
