@@ -2,7 +2,7 @@ import { deliveryMode, stopUsageMode, tagNamePattern, toolNamePattern } from "./
 import { parseFallbackRegions, resumeRetryDefaults, vertexFetch } from "./transport.mjs";
 
 const id = "vertex-native-text-transport";
-const version = "1.0.1";
+const version = "1.0.2";
 const context = globalThis.SillyTavern?.getContext?.();
 const registered = Symbol.for(id);
 const num = new Intl.NumberFormat("zh-CN");
@@ -26,6 +26,7 @@ if (globalThis.__TAURITAVERN__ && context?.extensionSettings && !globalThis[regi
   globalThis[registered] = true;
   const readSettings = () => context.extensionSettings[id] || {};
   const recent = new Map();
+  let panel;
   let status;
   let refresh = () => {};
   const notify = text => { if (status?.isConnected) status.textContent = text; };
@@ -42,9 +43,7 @@ if (globalThis.__TAURITAVERN__ && context?.extensionSettings && !globalThis[regi
       ? text => context.getTextTokens(context.tokenizers.GEMMA, text).length : undefined,
   });
 
-  function mount() {
-    const parent = document.getElementById("vertexai_form");
-    if (!parent || document.getElementById(id)) return;
+  function buildPanel() {
     const stored = readSettings();
     const panel = node("details", "vnt-panel");
     panel.id = id;
@@ -231,12 +230,34 @@ if (globalThis.__TAURITAVERN__ && context?.extensionSettings && !globalThis[regi
       context.saveSettingsDebounced?.();
       notify("设置已保存，下一次请求生效");
     });
-    parent.append(panel);
+    return panel;
+  }
+
+  function mount() {
+    const form = document.getElementById("vertexai_form");
+    // The host can leave the form shell connected while parking its controls.
+    if (!form?.querySelector("#model_vertexai_select") || panel?.parentElement === form) return;
+    panel ??= buildPanel();
+    form.append(panel);
+  }
+
+  const observer = new MutationObserver(mount);
+  let observedDrawer;
+  function watchDrawer() {
+    const drawer = document.getElementById("sys-settings-button") ?? document.getElementById("rm_api_block");
+    if (drawer !== observedDrawer) {
+      observer.disconnect();
+      if (drawer) observer.observe(drawer, { childList: true, subtree: true });
+      observedDrawer = drawer;
+    }
+    mount();
   }
 
   const events = context.eventTypes ?? context.event_types;
   const ready = events?.APP_READY ?? events?.APP_INITIALIZED;
-  if (ready) context.eventSource?.on(ready, mount);
-  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", mount, { once: true });
-  else mount();
+  for (const event of [ready, events?.CHATCOMPLETION_SOURCE_CHANGED, events?.MAIN_API_CHANGED]) {
+    if (event) context.eventSource?.on(event, watchDrawer);
+  }
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", watchDrawer, { once: true });
+  else watchDrawer();
 }
