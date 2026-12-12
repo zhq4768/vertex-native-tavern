@@ -1,4 +1,4 @@
-import { bufferReply, builtinTool, chooseTool, deliveryMode, formatUsage, stopUsageMode, tagNamePattern, usageSummary } from "./delivery.mjs";
+import { bufferReply, builtinTool, chooseTool, explicitlySelected, deliveryMode, formatUsage, stopUsageMode, tagNamePattern, usageSummary } from "./delivery.mjs";
 import { encodeInput } from "./input.mjs";
 
 const endpoint = "/api/backends/chat-completions/generate";
@@ -107,9 +107,7 @@ export function prepareNativeRequest(body, settings) {
       /image|nano-banana|embedding/i.test(body.model) ||
       (settings.model && settings.model !== body.model) ||
       body.functions?.length ||
-      body.function_call || body.messages.some(m => !object(m) || m.role === "tool" || m.role === "function" || m.tool_calls?.length ||
-        (Array.isArray(m.native?.gemini?.content?.parts) && m.native.gemini.content.parts.some(part =>
-          object(part) && nativeToolFields.some(field => field in part)))) ||
+      body.function_call || body.messages.some(m => !object(m)) ||
       body.json_schema || body.responseSchema || (body.response_format && body.response_format.type !== "text") ||
       (body.responseMimeType && body.responseMimeType !== "text/plain") ||
       (body.n ?? 1) !== 1 || (body.best_of ?? 1) !== 1 || body.enable_web_search || body.use_google_search ||
@@ -125,8 +123,15 @@ export function prepareNativeRequest(body, settings) {
   const declaration = chooseTool(body, added, settings);
   if (!declaration) return null;
   const { name } = declaration;
+  if (body.messages.some(m => Array.isArray(m.native?.gemini?.content?.parts) &&
+      m.native.gemini.content.parts.some(p => p?.executableCode || p?.codeExecutionResult))) return null;
+  if ((!declaration.parametersJsonSchema || !explicitlySelected(body, added, name)) &&
+      body.messages.some(m => m.role === "tool" || m.role === "function" || m.tool_calls?.length ||
+        (Array.isArray(m.native?.gemini?.content?.parts) && m.native.gemini.content.parts.some(part =>
+          object(part) && nativeToolFields.some(field => field in part))))) return null;
+  const fields = Object.keys((declaration.parametersJsonSchema ?? declaration.parameters).properties);
   const continuation = body.type === "continue";
-  const instruction = `Deliver the visible reply through ${name} once. Preserve the requested language, formatting and section order.` +
+  const instruction = `Deliver the visible reply through ${name} once.${fields.length === 1 ? ` Put the reply in ${fields[0]}.` : ""} Preserve the requested language, formatting and section order.` +
     (continuation ? " Start at the exact end of the previous assistant reply. Return only the new suffix, without a recap, heading, repeated opening or a second copy of earlier sections." : "");
   const messages = [...body.messages];
   const last = messages.at(-1);
@@ -137,7 +142,7 @@ export function prepareNativeRequest(body, settings) {
   } else {
     messages.push({ role: "user", content: instruction });
   }
-  const { tools, toolConfig, tool_choice, ...request } = body;
+  const { tools, toolConfig, tool_config: legacyConfig, tool_choice, ...request } = body;
   const { tool_config, ...additional } = added;
   return { ...request, stream: true, messages, custom_include_body: JSON.stringify({
     ...additional,
@@ -283,10 +288,15 @@ function createDecoder(settings, delivery = {}) {
             incompleteArgs = call.willContinue ?? call.partialArgs?.at(-1)?.willContinue ?? false;
             continue;
           }
-          const pieces = (call.partialArgs || []).filter(arg => arg.jsonPath === "$.content");
-          if (!pieces.length && typeof call.args?.content === "string") {
-            if (!call.args.content.startsWith(previous)) throw new Error("工具参数前后不一致");
-            text = call.args.content.slice(previous.length);
+          const field = delivery.field ?? "content";
+          const paths = [`$.${field}`, `$['${field}']`, `$["${field}"]`];
+          const pieces = (call.partialArgs || []).filter(arg => paths.includes(arg.jsonPath));
+          if (call.partialArgs?.length !== undefined && pieces.length !== call.partialArgs.length) {
+            throw new Error("收到未预期的正文字段");
+          }
+          if (!pieces.length && typeof call.args?.[field] === "string") {
+            if (!call.args[field].startsWith(previous)) throw new Error("工具参数前后不一致");
+            text = call.args[field].slice(previous.length);
             incompleteArgs = call.willContinue === true;
           } else {
             text = pieces.map(arg => typeof arg.stringValue === "string" ? arg.stringValue : "").join("");
@@ -603,14 +613,16 @@ export function vertexFetch(originalFetch, readSettings, notify = () => {}, orig
     const mode = deliveryMode(settings);
     if (mode === "off" && [undefined, "off"].includes(settings.inputEncoding)) return originalFetch(input, init);
     let url;
+    const isRequest = input instanceof Request ||
+      (Object.prototype.toString.call(input) === "[object Request]" && typeof input.clone === "function");
     try {
-      url = new URL(input instanceof Request ? input.url : input, origin);
+      url = new URL(isRequest ? input.url : input, origin);
     } catch { return originalFetch(input, init); }
-    const method = String(init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
+    const method = String(init?.method ?? (isRequest ? input.method : "GET")).toUpperCase();
     if (method !== "POST" || url.origin !== origin || url.pathname !== endpoint) {
       return originalFetch(input, init);
     }
-    const request = new Request(input instanceof Request ? input.clone() : url, init);
+    const request = new Request(isRequest ? input.clone() : url, init);
     let payload;
     try { payload = await request.clone().json(); } catch { return originalFetch(request); }
     if (payload?.chat_completion_source !== "vertexai") return originalFetch(request);
@@ -660,7 +672,7 @@ export function vertexFetch(originalFetch, readSettings, notify = () => {}, orig
       const options = { headers, body: JSON.stringify(payload), ...(signal ? { signal } : {}) };
       const region = validRegion(payload.vertexai_region) ? { region: payload.vertexai_region } : {};
       report("request", region);
-      const response = await (input instanceof Request
+      const response = await (isRequest
         ? originalFetch(new Request(request, options))
         : originalFetch(input, { ...init, ...options }));
       report("http", { status: response.status, ...region });
@@ -669,7 +681,7 @@ export function vertexFetch(originalFetch, readSettings, notify = () => {}, orig
     const added = JSON.parse(prepared.custom_include_body);
     const declaration = added.tools[0].functionDeclarations[0];
     const previousReply = payload.type === "continue" ? payload.messages.findLast(message => message.role === "assistant")?.content : undefined;
-    const delivery = { name: declaration.name, previousReply: typeof previousReply === "string" ? previousReply : undefined };
+    const delivery = { name: declaration.name, field: Object.keys((declaration.parametersJsonSchema ?? declaration.parameters).properties)[0], previousReply: typeof previousReply === "string" ? previousReply : undefined };
     if (settings.toolMode === "soliumbra") {
       const schema = declaration.parametersJsonSchema;
       const names = Object.keys(schema.properties);
@@ -702,7 +714,7 @@ export function vertexFetch(originalFetch, readSettings, notify = () => {}, orig
       const messages = prefix ? [
         ...prepared.messages,
         { role: "assistant", content: prefix },
-        { role: "user", content: `从上一条正文的最后一个字接着写，保持原来的语言和格式。请调用一次 ${delivery.name}，把新增正文放进 content，写完即结束调用。` },
+        { role: "user", content: `从上一条正文的最后一个字接着写，保持原来的语言和格式。请调用一次 ${delivery.name}，把新增正文放进 ${delivery.field}，写完即结束调用。` },
       ] : prepared.messages;
       const custom = added.generationConfig?.maxOutputTokens === undefined
         ? prepared.custom_include_body

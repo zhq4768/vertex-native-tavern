@@ -14,6 +14,14 @@ export function stopUsageMode(settings) {
   return settings.waitForStopUsage ? "complete" : "immediate";
 }
 
+export function explicitlySelected(body, added, name) {
+  const native = added.toolConfig ?? added.tool_config ?? body.toolConfig ?? body.tool_config;
+  const cfg = native?.functionCallingConfig ?? native?.function_calling_config;
+  const names = cfg?.allowedFunctionNames ?? cfg?.allowed_function_names;
+  return body.tool_choice?.function?.name === name ||
+    (cfg?.mode === "ANY" && Array.isArray(names) && names.length === 1 && names[0] === name);
+}
+
 export function chooseTool(body, added, settings) {
   const selection = settings.toolMode || "builtin";
   const selectedName = { builtin: builtinTool, response_body: "response_body", soliumbra: "soliumbra_reply" }[selection]
@@ -25,19 +33,25 @@ export function chooseTool(body, added, settings) {
   if (openai.some(tool => tool?.type !== "function" || !tool.function) ||
       google.some(tool => Object.keys(tool ?? {}).length !== 1 ||
         !Array.isArray(tool?.functionDeclarations) || !tool.functionDeclarations.length)) return null;
+  if ([added.toolConfig, added.tool_config, body.toolConfig, body.tool_config].filter(v => v != null).length > 1) return null;
   const declarations = [...openai.map(tool => tool.function), ...google.flatMap(tool => tool.functionDeclarations)];
-  if (declarations.length > 1 || (declarations.length && (selection === "builtin" || declarations[0]?.name !== selectedName))) return null;
+  if (declarations.some(item => !toolNamePattern.test(item?.name ?? ""))) return null;
+  const matches = declarations.filter(item => item?.name === selectedName);
+  if (declarations.length && (selection === "builtin" || matches.length !== 1)) return null;
+  if (declarations.length > 1 && !explicitlySelected(body, added, selectedName)) return null;
   if (!declarations.length && !["builtin", "response_body"].includes(selection)) return null;
   const choice = body.tool_choice;
-  if ((choice === "none" && declarations.length) || (choice != null && !["auto", "required", "none"].includes(choice) &&
+  if (choice === "none" || (choice != null && !["auto", "required", "none"].includes(choice) &&
       choice?.function?.name !== selectedName)) return null;
-  const nativeConfig = added.toolConfig ?? added.tool_config ?? body.toolConfig;
+  const nativeConfig = added.toolConfig ?? added.tool_config ?? body.toolConfig ?? body.tool_config;
   if (nativeConfig) {
-    const config = nativeConfig.functionCallingConfig;
+    const config = nativeConfig.functionCallingConfig ?? nativeConfig.function_calling_config;
+    const names = config?.allowedFunctionNames ?? config?.allowed_function_names;
     if (!config || ![undefined, "AUTO", "ANY"].includes(config.mode) ||
-        (config.allowedFunctionNames?.length && !config.allowedFunctionNames.includes(selectedName))) return null;
+        (names != null && (!Array.isArray(names) || (names.length && (names.length !== 1 || names[0] !== selectedName))))) return null;
   }
-  const input = declarations[0];
+  const input = matches[0];
+  if (selection === "custom" && !input?.parametersJsonSchema && !input?.parameters) return null;
   const schema = input?.parametersJsonSchema ?? input?.parameters ?? {
     type: "OBJECT", properties: { content: { type: "STRING" } }, required: ["content"],
   };
@@ -47,7 +61,7 @@ export function chooseTool(body, added, settings) {
     String(schema.properties[key]?.type).toLowerCase() !== "string") || schema.required.some(key => !keys.includes(key))) return null;
   if (selection === "soliumbra") {
     if (keys.length < 2 || !schema.required.length) return null;
-  } else if (keys.length !== 1 || keys[0] !== "content" || !schema.required.includes("content")) return null;
+  } else if (keys.length !== 1 || (selection !== "custom" && keys[0] !== "content") || schema.required.length !== 1 || schema.required[0] !== keys[0]) return null;
   const description = input?.description ?? "Deliver the visible reply.";
   // A full-restructure helper can store the complete prompt in this field.
   if (typeof description !== "string" || new TextEncoder().encode(description).length > 512) return null;

@@ -693,3 +693,56 @@ test("a complete final event without a blank separator still delivers finish and
   assert.match(output, /"totalTokenCount":11/);
   assert.doesNotMatch(output, /"error":/);
 });
+
+const storySettings = { mode: "stream", toolMode: "custom", customTool: "submit_story_output" };
+const storyTool = { type: "function", function: { name: storySettings.customTool, parameters: schema({ response: stringField }) } };
+const storyPayload = { ...request, tools: [storyTool] };
+
+test("named custom field survives partial frames, snapshots and continuation", async () => {
+  const sent = [];
+  const wrapped = vertexFetch(async (_, init) => {
+    sent.push(JSON.parse(init.body));
+    if (sent.length > 1) return upstream(frame([named("submit_story_output", { response: "尾。" })], "STOP"));
+    const partial = path => ({ functionCall: { name: storySettings.customTool, willContinue: true,
+      partialArgs: [{ jsonPath: path, stringValue: "文" }] } });
+    return upstream(frame([partial("$.response"), partial("$['response']"), partial('$["response"]')]),
+      frame([named("submit_story_output", { response: "文文文中" })], "MAX_TOKENS"));
+  }, () => storySettings, undefined, origin);
+  assert.equal(visible(await (await send(wrapped, storyPayload)).text()), "文文文中尾。");
+  assert.equal(sent.length, 2);
+  assert.match(sent[1].messages.at(-1).content, /放进 response/);
+});
+
+test("custom buffered JSON respects stop tags", async () => {
+  const wrapped = vertexFetch(async () => upstream(frame([named(storySettings.customTool,
+    { response: "<end>故事</end>多余文字" })], "STOP")),
+    () => ({ ...storySettings, mode: "buffer", tag: "end" }), undefined, origin);
+  const result = await send(wrapped, { ...storyPayload, stream: false, max_tokens: 8000 });
+  assert.equal((await result.json()).responseContent.parts[0].text, "<end>故事</end>");
+});
+
+test("tool history and multiple functions require an unambiguous current selection", () => {
+  const mixed = { ...storyPayload, tools: [{ type: "function", function: { name: "lookup" } }, storyTool],
+    messages: [{ role: "assistant", tool_calls: [{ id: "a" }] }, { role: "tool", tool_call_id: "a", content: "OK" }, ...request.messages] };
+  assert.equal(prepareNativeRequest(mixed, storySettings), null);
+  const chosen = { ...mixed, tool_choice: { type: "function", function: { name: storySettings.customTool } } };
+  const result = prepareNativeRequest(chosen, storySettings);
+  assert.deepEqual(result.messages.slice(0, 2), mixed.messages.slice(0, 2));
+  assert.deepEqual(JSON.parse(result.custom_include_body).tools[0].functionDeclarations.map(t => t.name), [storySettings.customTool]);
+  assert.equal(prepareNativeRequest({ ...chosen, tools: [storyTool, storyTool] }, storySettings), null);
+  assert.equal(prepareNativeRequest({ ...chosen, toolConfig: { functionCallingConfig: { mode: "ANY", allowedFunctionNames: ["lookup"] } } }, storySettings), null);
+  for (const parameters of [schema({ response: stringField }, []), schema({ response: { type: "number" } }), schema({ a: stringField, b: stringField })]) {
+    assert.equal(prepareNativeRequest({ ...storyPayload, tools: [{ type: "function", function: { name: storySettings.customTool, parameters } }] }, storySettings), null);
+  }
+});
+
+test("native ANY target handles sibling functions and honors disabled tools", () => {
+  const config = { functionCallingConfig: { mode: "ANY", allowedFunctionNames: [storySettings.customTool] } };
+  const payload = { ...request, custom_include_body: {
+    tools: [{ functionDeclarations: [{ name: "lookup" }, storyTool.function] }], toolConfig: config,
+  } };
+  const result = prepareNativeRequest(payload, storySettings);
+  assert.equal(JSON.parse(result.custom_include_body).tools[0].functionDeclarations[0].name, storySettings.customTool);
+  assert.equal(prepareNativeRequest({ ...payload, toolConfig: config }, storySettings), null);
+  assert.equal(prepareNativeRequest({ ...request, tool_choice: "none" }, { mode: "stream" }), null);
+});

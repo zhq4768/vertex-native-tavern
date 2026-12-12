@@ -2,7 +2,7 @@ import { deliveryMode, stopUsageMode, tagNamePattern, toolNamePattern } from "./
 import { parseFallbackRegions, resumeRetryDefaults, vertexFetch } from "./transport.mjs";
 
 const id = "vertex-native-text-transport";
-const version = "1.0.3";
+const version = "1.1.0";
 const context = globalThis.SillyTavern?.getContext?.();
 const registered = Symbol.for(id);
 const num = new Intl.NumberFormat("zh-CN");
@@ -196,7 +196,7 @@ if (globalThis.__TAURITAVERN__ && context?.extensionSettings && !globalThis[regi
       toolHint.textContent = ({
         response_body: "接管纯正文工具。酒馆助手请使用「输出防截断」格式。",
         soliumbra: "按预设字段顺序交付各栏目。依赖工具回调的预设请使用酒馆原生路径。",
-        custom: "要求预设本轮已声明同名工具，且只有一个必填字符串 content。",
+        custom: "要求预设本轮已声明同名工具，且只有一个必填字符串字段，字段名自动识别。",
       })[toolMode.value] ?? "";
       toolHint.hidden = !toolHint.textContent;
     }
