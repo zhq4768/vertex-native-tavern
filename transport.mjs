@@ -1,4 +1,4 @@
-import { bufferReply, builtinTool, chooseTool, explicitlySelected, deliveryMode, formatUsage, stopUsageMode, tagNamePattern, usageSummary } from "./delivery.mjs";
+import { bufferReply, builtinTool, chooseTool, explicitlySelected, deliveryMode, formatUsage, stopUsageMode, tagNamePattern, twinStaging, usageSummary } from "./delivery.mjs";
 import { encodeInput } from "./input.mjs";
 
 const endpoint = "/api/backends/chat-completions/generate";
@@ -112,6 +112,7 @@ export function prepareNativeRequest(body, settings) {
       (body.responseMimeType && body.responseMimeType !== "text/plain") ||
       (body.n ?? 1) !== 1 || (body.best_of ?? 1) !== 1 || body.enable_web_search || body.use_google_search ||
       body.use_url_context || body.request_images) return null;
+  if (body.dryRun || twinStaging(body)) return null;
   let added = body.custom_include_body;
   if (added == null || (typeof added === "string" && !added.trim())) added = {};
   else if (typeof added === "string") {
@@ -135,12 +136,15 @@ export function prepareNativeRequest(body, settings) {
     (continuation ? " Start at the exact end of the previous assistant reply. Return only the new suffix, without a recap, heading, repeated opening or a second copy of earlier sections." : "");
   const messages = [...body.messages];
   const last = messages.at(-1);
-  if (last?.role === "user" && typeof last.content === "string") {
-    messages[messages.length - 1] = { ...last, content: last.content + "\n\n" + instruction };
-  } else if (last?.role === "user" && Array.isArray(last.content)) {
-    messages[messages.length - 1] = { ...last, content: [...last.content, { type: "text", text: instruction }] };
-  } else {
-    messages.push({ role: "user", content: instruction });
+  // TwinTail has already attached its own delivery instructions.
+  if (settings.toolMode !== "twintail") {
+    if (last?.role === "user" && typeof last.content === "string") {
+      messages[messages.length - 1] = { ...last, content: last.content + "\n\n" + instruction };
+    } else if (last?.role === "user" && Array.isArray(last.content)) {
+      messages[messages.length - 1] = { ...last, content: [...last.content, { type: "text", text: instruction }] };
+    } else {
+      messages.push({ role: "user", content: instruction });
+    }
   }
   const { tools, toolConfig, tool_config: legacyConfig, tool_choice, ...request } = body;
   const { tool_config, ...additional } = added;
@@ -249,6 +253,11 @@ function createDecoder(settings, delivery = {}) {
   return {
     frame(data, canContinue = false) {
       if (data.error || data.promptFeedback?.blockReason) return { data, end: true, status: "上游结束或拦截" };
+      if (delivery.staging) {
+        const reason = data.candidates?.[0]?.finishReason ?? data.choices?.[0]?.finish_reason;
+        if (reason && reason !== "FINISH_REASON_UNSPECIFIED") finish = reason;
+        return { data };
+      }
       for (const choice of data.choices || []) {
         const { native } = choice.delta || {};
         const parts = native?.gemini?.content?.parts;
@@ -423,6 +432,10 @@ export function restoreNativeStream(response, settings, notify = () => {}, conti
   }
   function finishStream(controller) {
     if (tagStopped) return finishTagged(controller);
+    if (continuation?.delivery?.staging && !upstreamFinish) {
+      // Report missing metadata without injecting an error into the helper's staged reply.
+      return stop(controller, "双马尾分段流缺少结束状态，请检查结尾", "stream-error", { errorCode: "missing-finish-reason" });
+    }
     const outcome = upstreamFinish === "MAX_TOKENS" ? "output-limit" :
       terminal.has(upstreamFinish) && upstreamFinish !== "STOP" ? "blocked" : "finished";
     return stop(controller, receive.complete(), outcome, { finishReason: upstreamFinish });
@@ -509,7 +522,9 @@ export function restoreNativeStream(response, settings, notify = () => {}, conti
           }
           const parsed = JSON.parse(data);
           Object.assign(usage, formatUsage(parsed.usageMetadata));
-          const reason = parsed.candidates?.[0]?.finishReason;
+          const choiceReason = continuation?.delivery?.staging && parsed.choices?.[0]?.finish_reason;
+          const reason = parsed.candidates?.[0]?.finishReason ?? (choiceReason === "stop" ? "STOP" :
+            choiceReason === "length" ? "MAX_TOKENS" : undefined);
           if (terminal.has(reason) || ["CONTINUATION", "MALFORMED_FUNCTION_CALL"].includes(reason)) upstreamFinish = reason;
           const status = transientStatus(parsed);
           if (tagStopped) {
@@ -627,6 +642,15 @@ export function vertexFetch(originalFetch, readSettings, notify = () => {}, orig
     try { payload = await request.clone().json(); } catch { return originalFetch(request); }
     if (payload?.chat_completion_source !== "vertexai") return originalFetch(request);
     let prepared = prepareNativeRequest(payload, settings);
+    // Do not force streaming, change the output budget, re-encode input or insert
+    // a second transport. Only guard recognized live requests before first data.
+    const staging = mode !== "off" && settings.toolMode === "twintail" && payload.stream === true &&
+      !payload.reverse_proxy && !payload.dryRun && !["quiet", "impersonate", "continue"].includes(payload.type) &&
+      (!settings.model || settings.model === payload.model) && /^gemini-/i.test(payload.model) &&
+      !/image|nano-banana|embedding/i.test(payload.model) && (payload.n ?? 1) === 1 &&
+      !payload.functions?.length && !payload.function_call && !payload.request_images && (payload.best_of ?? 1) === 1 &&
+      !payload.enable_web_search && !payload.use_google_search && !payload.use_url_context &&
+      Array.isArray(payload.messages) && payload.messages.every(object) && twinStaging(payload);
     const started = performance.now();
     const diagnostic = { request: ++sequence, startedAt: new Date().toISOString(), mode, outcome: "running", events: [], segments: [] };
     let segments = 0;
@@ -645,7 +669,7 @@ export function vertexFetch(originalFetch, readSettings, notify = () => {}, orig
     }
     const headers = new Headers(request.headers);
     headers.delete("content-length");
-    if (prepared || (mode === "off" && Array.isArray(payload.messages) && !payload.reverse_proxy && !payload.tools?.length)) {
+    if ((prepared && settings.toolMode !== "twintail") || (mode === "off" && Array.isArray(payload.messages) && !payload.reverse_proxy && !payload.tools?.length)) {
       const encoded = await encodeInput(payload, settings, inputOptions.readInput?.(), inputOptions.countTokens, request.signal,
         inputOptions.readHistory?.());
       if (encoded.format) report("input-encoding", { format: encoded.format, reason: encoded.reason, count: encoded.encodedMessages });
@@ -657,7 +681,10 @@ export function vertexFetch(originalFetch, readSettings, notify = () => {}, orig
         }
       }
     }
-    if (!prepared) {
+    if (staging) {
+      prepared = payload;
+      report("twintail", { format: staging });
+    } else if (!prepared) {
       if (mode !== "off" && settings.toolMode === "response_body" && helperFullMode(payload)) {
         const message = "酒馆助手把预设和历史放进了 response_body 工具描述。请切换为「输出防截断」后重试。";
         notify(message);
@@ -678,10 +705,10 @@ export function vertexFetch(originalFetch, readSettings, notify = () => {}, orig
       report("http", { status: response.status, ...region });
       return response;
     };
-    const added = JSON.parse(prepared.custom_include_body);
-    const declaration = added.tools[0].functionDeclarations[0];
+    const added = staging ? {} : JSON.parse(prepared.custom_include_body);
+    const declaration = staging ? null : added.tools[0].functionDeclarations[0];
     const previousReply = payload.type === "continue" ? payload.messages.findLast(message => message.role === "assistant")?.content : undefined;
-    const delivery = { name: declaration.name, field: Object.keys((declaration.parametersJsonSchema ?? declaration.parameters).properties)[0], previousReply: typeof previousReply === "string" ? previousReply : undefined };
+    const delivery = staging ? { staging } : { name: declaration.name, field: Object.keys((declaration.parametersJsonSchema ?? declaration.parameters).properties)[0], previousReply: typeof previousReply === "string" ? previousReply : undefined };
     if (settings.toolMode === "soliumbra") {
       const schema = declaration.parametersJsonSchema;
       const names = Object.keys(schema.properties);
@@ -695,15 +722,15 @@ export function vertexFetch(originalFetch, readSettings, notify = () => {}, orig
     const serviceAccount = prepared.vertexai_auth_mode === "full";
     const pinnedCache = Boolean(prepared.cachedContent || prepared.cached_content || added.cachedContent || added.cached_content);
     const selectedRegion = typeof prepared.vertexai_region === "string" ? prepared.vertexai_region.trim().toLowerCase() : "";
-    const defaultGlobal = serviceAccount && !pinnedCache && !selectedRegion &&
+    const defaultGlobal = !staging && serviceAccount && !pinnedCache && !selectedRegion &&
       /^gemini-4-(?:carbon|neon|hydrogen)$/i.test(prepared.model);
     const initialPayload = defaultGlobal ? { ...prepared, vertexai_region: "global" } : prepared;
     const regionName = defaultGlobal ? "global" : selectedRegion;
     let region = validRegion(regionName) ? regionName : undefined;
-    const fallbackRegions = serviceAccount && !pinnedCache && region
+    const fallbackRegions = !staging && serviceAccount && !pinnedCache && region
       ? (parseFallbackRegions(settings.fallbackRegions) ?? []).filter(fallback => fallback !== region) : [];
     const cancel = new AbortController();
-    const segmented = !delivery.fields && Number.isSafeInteger(originalBudget) && originalBudget > 65536;
+    const segmented = !staging && !delivery.fields && Number.isSafeInteger(originalBudget) && originalBudget > 65536;
     const maxSegmentBudget = Number.isInteger(settings.segmentTokens) && settings.segmentTokens >= 1024 && settings.segmentTokens <= 65536
       ? settings.segmentTokens : segmentBudget;
     const makeSegment = prefix => {
@@ -777,6 +804,7 @@ export function vertexFetch(originalFetch, readSettings, notify = () => {}, orig
       },
       cancel: reason => cancel.abort(reason),
     });
+    if (staging) return restored;
     return mode === "buffer" || payload.stream !== true ? bufferReply(restored, payload.stream === true, request.signal) : restored;
   };
 }

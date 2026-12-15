@@ -2,7 +2,7 @@ import { deliveryMode, stopUsageMode, tagNamePattern, toolNamePattern } from "./
 import { parseFallbackRegions, resumeRetryDefaults, vertexFetch } from "./transport.mjs";
 
 const id = "vertex-native-text-transport";
-const version = "1.1.0";
+const version = "1.2.0";
 const context = globalThis.SillyTavern?.getContext?.();
 const registered = Symbol.for(id);
 const num = new Intl.NumberFormat("zh-CN");
@@ -14,6 +14,7 @@ const node = (tag, className, text) => {
 };
 const modes = [["off", "关闭 · 普通 Vertex"], ["stream", "流式抗截断"], ["buffer", "非流式抗截断"]];
 const tools = [["builtin", "内置正文工具"], ["response_body", "酒馆助手 response_body"],
+  ["twintail", "双马尾 · 自动识别三种传输"],
   ["custom", "指定单字段工具"], ["soliumbra", "小猫 soliumbra_reply · 多字段"]];
 const encodings = [["off", "关闭 · 原文"], ["unicode", "Unicode"], ["alternate", "隔字 Unicode"],
   ["table", "高频字表"], ["gbk", "GBK 十六进制"], ["auto", "自动 · 按估算 token"]];
@@ -195,6 +196,7 @@ if (globalThis.__TAURITAVERN__ && context?.extensionSettings && !globalThis[regi
       inputScope.disabled = encoding.value === "off";
       toolHint.textContent = ({
         response_body: "接管纯正文工具。酒馆助手请使用「输出防截断」格式。",
+        twintail: "单字段 response 支持正文续写。真流 1 / 2 保留原始结构，仅在收到内容前重试 429 / 503，由双马尾负责拆段。未识别时直通。",
         soliumbra: "按预设字段顺序交付各栏目。依赖工具回调的预设请使用酒馆原生路径。",
         custom: "要求预设本轮已声明同名工具，且只有一个必填字符串字段，字段名自动识别。",
       })[toolMode.value] ?? "";

@@ -698,6 +698,71 @@ const storySettings = { mode: "stream", toolMode: "custom", customTool: "submit_
 const storyTool = { type: "function", function: { name: storySettings.customTool, parameters: schema({ response: stringField }) } };
 const storyPayload = { ...request, tools: [storyTool] };
 
+const twinSettings = { mode: "stream", toolMode: "twintail", retryCount: 1, retrySeconds: 0 };
+const twinTool = { type: "function", function: { name: "submit_story_output",
+  description: "Emit the entire reply inside this tool. Place every part of the answer in the response field and do not write plain assistant text outside this tool call.",
+  parameters: schema({ response: { type: "string", description: "Complete reply text following all requested tags and structure." } }) } };
+const curtain = { ...request, messages: [{ role: "system", content: "<xml_curtain_staging_contract>" },
+  { role: "user", content: [{ type: "text", text: "[Curtain Staging: 3]" }] }] };
+const staged = { ...request, json_schema: { name: "staged_manuscript_4", value: schema(Object.fromEntries(
+  [1, 2, 3, 4].map(i => ["seg_" + i, schema({ beat: stringField, text: stringField })]))) } };
+
+test("TwinTail keeps the first prompt intact and continues only response", async () => {
+  const sent = [];
+  const wrapped = vertexFetch(async (_, init) => {
+    sent.push(JSON.parse(init.body));
+    return upstream(frame([named("submit_story_output", { response: sent.length === 1 ? "上" : "下" })],
+      sent.length === 1 ? "MAX_TOKENS" : "STOP"));
+  }, () => twinSettings, undefined, origin);
+  const output = await send(wrapped, { ...request, tools: [twinTool], tool_choice: "auto" });
+  assert.equal(visible(await output.text()), "上下");
+  assert.deepEqual(sent[0].messages, request.messages);
+  assert.match(sent[1].messages.at(-1).content, /放进 response/);
+  assert.equal(JSON.parse(sent[0].custom_include_body).toolConfig.functionCallingConfig.streamFunctionCallArguments, true);
+});
+
+test("TwinTail passes unrelated, mixed, disabled, and multi-field calls through", () => {
+  for (const data of [request, storyPayload, { ...request, tools: [twinTool], tool_choice: "none" },
+    { ...request, tools: [twinTool, storyTool], tool_choice: { function: { name: "submit_story_output" } } },
+    { ...request, tools: [{ ...twinTool, function: { ...twinTool.function, parameters: schema({
+      ...twinTool.function.parameters.properties, note: stringField }) } }] }]) {
+    assert.equal(prepareNativeRequest(data, twinSettings), null);
+  }
+});
+
+test("TwinTail staged streams retry only before content and keep the helper envelope", async () => {
+  for (const payload of [curtain, staged]) {
+    let calls = 0;
+    const raw = payload === staged ? '{"seg_1":{"beat":"a","text":"甲"}}' : '<act_curtain index="1">甲</act_curtain>';
+    const wrapped = vertexFetch(async (_, init) => {
+      assert.deepEqual(JSON.parse(init.body), payload);
+      if (++calls === 1) return payload === staged ? new Response("", { status: 429 }) : upstream({ error: { code: 503 } });
+      return upstream(frame([{ text: raw }], "STOP"), "[DONE]");
+    }, () => twinSettings, undefined, origin);
+    assert.equal(visible(await (await send(wrapped, payload)).text()), raw);
+    assert.equal(calls, 2);
+  }
+  let calls = 0;
+  const wrapped = vertexFetch(async () => {
+    calls++;
+    return upstream(frame([{ text: "已收到" }]), { error: { code: 503 } });
+  }, () => twinSettings, undefined, origin);
+  assert.match(await (await send(wrapped, curtain)).text(), /503/);
+  assert.equal(calls, 1);
+});
+
+test("TwinTail cannot be double wrapped, even with the default tool or a dry run", async () => {
+  assert.equal(prepareNativeRequest(curtain, config), null);
+  assert.equal(prepareNativeRequest({ ...request, tools: [twinTool], dryRun: true }, twinSettings), null);
+  const records = [];
+  const wrapped = vertexFetch(async () => upstream(frame([{ text: "前半" }]), "[DONE]"),
+    () => twinSettings, undefined, origin, item => records.push(item));
+  const text = await (await send(wrapped, staged)).text();
+  assert.equal(visible(text), "前半");
+  assert.doesNotMatch(text, /"error"|STOP/);
+  assert.equal(records.at(-1).events.at(-1).errorCode, "missing-finish-reason");
+});
+
 test("named custom field survives partial frames, snapshots and continuation", async () => {
   const sent = [];
   const wrapped = vertexFetch(async (_, init) => {

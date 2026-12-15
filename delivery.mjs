@@ -22,9 +22,31 @@ export function explicitlySelected(body, added, name) {
     (cfg?.mode === "ANY" && Array.isArray(names) && names.length === 1 && names[0] === name);
 }
 
+// The helper owns staging and must receive the unmodified JSON or curtain tags.
+export function twinStaging(body) {
+  if (body.tools?.length || body.tool_choice && !["auto", "none"].includes(body.tool_choice)) return "";
+  const spec = body.json_schema ?? body.response_format?.json_schema;
+  if (spec) {
+    const n = /^staged_manuscript_(4|6|10)$/.exec(spec.name)?.[1];
+    const props = (spec.value ?? spec.schema)?.properties;
+    if (!n || !props) return "";
+    for (let i = 1; i <= Number(n); i++) {
+      const fields = props["seg_" + i]?.properties;
+      if (String(fields?.beat?.type).toLowerCase() !== "string" ||
+          String(fields?.text?.type).toLowerCase() !== "string") return "";
+    }
+    return "json";
+  }
+  const has = (content, marker) => typeof content === "string" ? content.includes(marker) :
+    Array.isArray(content) && content.some(p => typeof p?.text === "string" && p.text.includes(marker));
+  const user = body.messages.findLast(m => m.role === "user");
+  return has(user?.content, "[Curtain Staging:") && body.messages.some(m =>
+    m.role === "system" && has(m.content, "<xml_curtain_staging_contract>")) ? "curtain" : "";
+}
+
 export function chooseTool(body, added, settings) {
   const selection = settings.toolMode || "builtin";
-  const selectedName = { builtin: builtinTool, response_body: "response_body", soliumbra: "soliumbra_reply" }[selection]
+  const selectedName = { builtin: builtinTool, response_body: "response_body", soliumbra: "soliumbra_reply", twintail: "submit_story_output" }[selection]
     ?? settings.customTool?.trim();
   if (!toolNamePattern.test(selectedName ?? "")) return null;
   const openai = body.tools ?? [];
@@ -51,6 +73,10 @@ export function chooseTool(body, added, settings) {
         (names != null && (!Array.isArray(names) || (names.length && (names.length !== 1 || names[0] !== selectedName))))) return null;
   }
   const input = matches[0];
+  if (selection === "twintail" && (declarations.length !== 1 ||
+      input?.description !== "Emit the entire reply inside this tool. Place every part of the answer in the response field and do not write plain assistant text outside this tool call." ||
+      (input.parametersJsonSchema ?? input.parameters)?.properties?.response?.description !==
+        "Complete reply text following all requested tags and structure.")) return null;
   if (selection === "custom" && !input?.parametersJsonSchema && !input?.parameters) return null;
   const schema = input?.parametersJsonSchema ?? input?.parameters ?? {
     type: "OBJECT", properties: { content: { type: "STRING" } }, required: ["content"],
@@ -61,7 +87,8 @@ export function chooseTool(body, added, settings) {
     String(schema.properties[key]?.type).toLowerCase() !== "string") || schema.required.some(key => !keys.includes(key))) return null;
   if (selection === "soliumbra") {
     if (keys.length < 2 || !schema.required.length) return null;
-  } else if (keys.length !== 1 || (selection !== "custom" && keys[0] !== "content") || schema.required.length !== 1 || schema.required[0] !== keys[0]) return null;
+  } else if (keys.length !== 1 || (selection !== "custom" && keys[0] !== (selection === "twintail" ? "response" : "content")) ||
+      schema.required.length !== 1 || schema.required[0] !== keys[0]) return null;
   const description = input?.description ?? "Deliver the visible reply.";
   // A full-restructure helper can store the complete prompt in this field.
   if (typeof description !== "string" || new TextEncoder().encode(description).length > 512) return null;
