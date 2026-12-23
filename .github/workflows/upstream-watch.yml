@@ -1,0 +1,35 @@
+name: 快速 V 与原生 V 上游检查
+on:
+  schedule:
+    - cron: '37 1 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/upstream-watch.yml
+      - .github/scripts/upstream_watch.py
+      - .github/scripts/test_upstream_watch.py
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: vertex-upstream-watch
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: github.repository == 'zhq4768/vertex-native-tavern' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 运行离线测试
+        run: python3 -m unittest discover -s .github/scripts -p test_upstream_watch.py
+      - name: 比较上游提交并维护本仓库的更新提醒
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/upstream_watch.py

@@ -59,3 +59,12 @@
 在 Node.js 20 或更新版本运行 node --test transport.test.mjs。测试使用模拟 Vertex 流、fetch 替身和分词器替身。正式长文应先在当前 Canary 和目标预设跑一条短回复，核对首段、续写、状态栏和记忆摘要的交付。
 
 功能设计参考 [第三方抗截断插件](https://github.com/ken050210/vertex-streaming-anti-truncation)。本项目独立实现。
+
+## 上游更新提醒
+
+本仓库的 [GitHub Actions](https://github.com/zhq4768/vertex-native-tavern/actions/workflows/upstream-watch.yml) 计划每天北京时间 09:37 检查一次，也可在页面点击 **Run workflow**，选择 `main` 立即检查。这里只检查更新，不会改动快速 V、原生 V 的代码或酒馆设置。
+
+- 快速 V 跟踪 [bad-woman/vertex2openai](https://github.com/bad-woman/vertex2openai)，从 `45d999a` 开始比较。
+- 原生 V 参考 [ken050210/vertex-streaming-anti-truncation](https://github.com/ken050210/vertex-streaming-anti-truncation)，从原生 V 1.2.0 发布时的 `0578fc0` 开始比较。
+
+起点仅用于查看这两个项目的 `main` 在此后有哪些变化。未逐项核实的功能仍需人工对照。每个项目有变化时，机器人在[本仓库 Issues](https://github.com/zhq4768/vertex-native-tavern/issues) 建立一条提醒，之后只在新提交到来时刷新并重新打开同一条。可以关闭提醒，请保留首行跟踪标记。无变化时只写运行摘要。工作流只使用 GitHub 自带的临时令牌。
