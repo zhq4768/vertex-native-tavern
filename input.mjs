@@ -1,6 +1,7 @@
 const han = /\p{Script=Han}/u;
 const encoded = /(?:\\u(?:[0-9a-f]{4}|\{[0-9a-f]+\})|\{(?:[0-9a-f]{4})+\}|\[VTX:[^\]]*\])/i;
-const tokens = /(<[^>\n]+>|```[\s\S]*?```)|\p{Script=Han}+/gu;
+// A heart or numeric comparison such as "<3" must not hide the following text.
+const tokens = /(<(?![\d\s])[^<>\r\n]+>|```[\s\S]*?```)|\p{Script=Han}+/gu;
 const maxRequestBytes = 8 * 1024 * 1024;
 let gbkMap;
 
@@ -69,25 +70,49 @@ async function encodeMessage(text, mode, countTokens, signal) {
   return { value, format };
 }
 
+// Normalize for comparison only. Encode the outgoing string, including its
+// actual whitespace, rather than replacing it with the local chat copy.
+const floorKey = text => text.trim().replace(/\r\n?/g, "\n");
+const wrappedReply = /^<([\p{L}_:][\p{L}\p{N}._:-]*)>([^<>]+)<\/\1>$/u;
+
 function selectMessages(messages, scope, rawInput, history) {
-  const index = messages.findLastIndex(message => message.role === "user");
+  const index = messages.findLastIndex(message => message?.role === "user");
   const selected = new Set();
-  if (typeof rawInput === "string" && messages[index]?.content === rawInput) selected.add(index);
-  if (!["recent", "chat"].includes(scope) || !Array.isArray(history)) return selected;
-  const entries = scope === "recent" ? history.filter(item => item.role === "assistant").slice(-2) : history;
+  const current = typeof rawInput === "string" ? floorKey(rawInput) : "";
+  const chat = Array.isArray(history) ? history : [];
+  const entries = scope === "recent" ? chat.filter(item => item?.role === "assistant").slice(-2) :
+    scope === "chat" ? chat : [];
   for (const role of ["user", "assistant"]) {
     const matching = new Map();
     for (const item of entries) {
-      if (item.role === role && typeof item.content === "string") {
-        matching.set(item.content, 1 + (matching.get(item.content) ?? 0));
+      if (item?.role === role && typeof item.content === "string") {
+        const key = floorKey(item.content);
+        if (key) matching.set(key, 1 + (matching.get(key) ?? 0));
       }
     }
+    const includeCurrent = role === "user" && current && !matching.has(current);
+    if (includeCurrent) matching.set(current, 1);
+    if (!matching.size) continue;
     const outbound = new Map();
     messages.forEach((message, position) => {
-      if (message.role !== role || message.tool_calls?.length || message.native || !matching.has(message.content)) return;
-      outbound.set(message.content, outbound.has(message.content) ? -1 : position);
+      if (message?.role !== role || message.tool_calls?.length || message.function_call || message.native ||
+          typeof message.content !== "string") return;
+      const key = floorKey(message.content);
+      // Only unwrap a single balanced tag around an entire recent AI reply.
+      // Never search within tag names, attributes or mixed preset/chat strings.
+      const inner = role === "assistant" && scope === "recent" ? wrappedReply.exec(key)?.[2].trim() : undefined;
+      if (matching.has(key) && matching.has(inner)) {
+        outbound.set(key, -1);
+        outbound.set(inner, -1);
+        return;
+      }
+      const target = matching.has(key) ? key : inner;
+      if (matching.has(target)) outbound.set(target, outbound.has(target) ? -1 : position);
     });
-    for (const [text, position] of outbound) if (position >= 0 && matching.get(text) === 1) selected.add(position);
+    for (const [text, position] of outbound) {
+      if (includeCurrent && text === current && position !== index) continue;
+      if (position >= 0 && matching.get(text) === 1) selected.add(position);
+    }
   }
   return selected;
 }

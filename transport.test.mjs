@@ -611,6 +611,87 @@ test("input encoding modifies only an exact current user message, and auto may k
   }
 });
 
+test("a heart or numeric comparison cannot swallow Han text before a closing bracket or tag", async () => {
+  const raw = '<3 甲 > <3 乙<标签 属性="保留">丙</标签>\r<3 丁\n```中文代码```';
+  const body = { messages: [{ role: "user", content: raw }] };
+  for (const inputEncoding of ["unicode", "alternate", "table", "gbk"]) {
+    const result = await encodeInput(body, { inputEncoding }, raw);
+    const text = result.body.messages[0].content.split("\n").slice(1).join("\n");
+    assert.doesNotMatch(text, /[甲乙丙丁]/);
+    assert.ok(text.startsWith("<3 "));
+    assert.ok(text.includes('<标签 属性="保留">'));
+    assert.ok(text.includes("</标签>\r<3 "));
+    assert.ok(text.endsWith("\n```中文代码```"));
+    assert.equal(body.messages[0].content, raw);
+  }
+});
+
+test("recent TT floors survive CRLF + trimming and single tags without changing the transmitted layout", async () => {
+  const history = [
+    { role: "assistant", content: "更早一楼" }, { role: "assistant", content: "离开" },
+    { role: "assistant", content: "\r\n 甲\r\n乙  " }, { role: "user", content: "  丙\r\n丁\t" },
+  ];
+  const messages = [{ role: "system", content: "离开" }, history[0],
+    { role: "assistant", content: "<离开>离开</离开>" },
+    { role: "assistant", content: "甲\n乙" }, { role: "user", content: "\t丙\n丁  " }];
+  const sent = [], records = [];
+  const wrapped = vertexFetch(async (_, init) => {
+    sent.push(JSON.parse(init.body));
+    return upstream(frame([tool("ok", false)], "STOP"));
+  }, () => ({ ...config, inputEncoding: "unicode", inputScope: "recent" }), undefined, origin,
+  report => records.push(report), { readInput: () => history.at(-1).content, readHistory: () => history });
+  const response = await wrapped(route, { method: "POST", body: JSON.stringify({ ...request, messages }) });
+  assert.equal(visible(await response.text()), "ok");
+  assert.equal(sent.length, 1);
+  assert.deepEqual(sent[0].messages.slice(0, 2), messages.slice(0, 2));
+  assert.ok(sent[0].messages[2].content.endsWith("\n<离开>\\u79bb\\u5f00</离开>"));
+  assert.ok(sent[0].messages[3].content.endsWith("\n\\u7532\n\\u4e59"));
+  // The built-in delivery mode appends a separate tool instruction.
+  const [input, instruction] = sent[0].messages[4].content.split("\n\n");
+  assert.ok(input.endsWith("\n\t\\u4e19\n\\u4e01  "));
+  assert.match(instruction, /vertex_deliver_text/);
+  assert.equal(records.at(-1).events.find(e => e.stage === "input-encoding").count, 3);
+  assert.doesNotMatch(JSON.stringify(records), /离开|更早一楼/);
+});
+
+test("normalization stays role scoped, rejects ambiguous repeats and does not search preset fragments", async () => {
+  const assistant = content => ({ role: "assistant", content });
+  const settings = { inputScope: "recent", inputEncoding: "unicode" };
+  for (const [messages, history] of [
+    [[assistant(" 离开 "), assistant("离开")], [assistant("离开")]],
+    [[assistant("离开")], [assistant("离开\r\n"), assistant(" 离开 ")]],
+    [[assistant("<标签>离开</标签>"), assistant("离开")], [assistant("离开")]],
+    [[assistant("<标签>离开</标签>")], [assistant("离开"), assistant("<标签>离开</标签>")]],
+    [[assistant("<离开>正文</离开>"), assistant("预设：离开"), assistant("离开\n其他文字"),
+      assistant("<离开>离开</别处>"), assistant('<指令 动作="离开">离开</指令>'),
+      { role: "user", content: "离开" }, { role: "system", content: "离开" }], [assistant("离开")]],
+  ]) {
+    const body = { messages };
+    const result = await encodeInput(body, settings, undefined, undefined, undefined, history);
+    assert.equal(result.body, body);
+    assert.equal(result.reason, "no-exact-chat-match");
+  }
+});
+
+test("normalized history keeps original CRLF and current mode skips stale users, tools and attachments", async () => {
+  const content = "\t前文\r\n后文 \r";
+  const raw = "前文\n后文";
+  const user = { role: "user", content };
+  const settings = { inputEncoding: "unicode", inputScope: "chat" };
+  const body = { messages: [user, { role: "user", content: "其他" }] };
+  const result = await encodeInput(body, settings, undefined, undefined, undefined, [{ role: "user", content: raw }]);
+  assert.ok(result.body.messages[0].content.endsWith("\n\t\\u524d\\u6587\r\n\\u540e\\u6587 \r"));
+  assert.equal(result.body.messages[1], body.messages[1]);
+  assert.equal((await encodeInput(body, { ...settings, inputScope: "current" }, raw)).body, body);
+  for (const message of [{ ...user, tool_calls: [{}] }, { ...user, native: {} }, { ...user, function_call: {} },
+    { ...user, content: [{ type: "text", text: raw }] }]) {
+    const original = { messages: [message] };
+    assert.equal((await encodeInput(original, settings, raw)).body, original);
+  }
+  const continuation = { messages: [user], type: "continue" };
+  assert.equal((await encodeInput(continuation, settings, raw)).body, continuation);
+});
+
 test("Vertex empty function-call terminator allows STOP and final usage to reach the client", async () => {
   const usageMetadata = { promptTokenCount: 52, candidatesTokenCount: 32, totalTokenCount: 84 };
   for (const name of ["vertex_deliver_text", "response_body"]) {

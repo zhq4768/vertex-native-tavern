@@ -2,7 +2,7 @@ import { deliveryMode, stopUsageMode, tagNamePattern, toolNamePattern } from "./
 import { parseFallbackRegions, resumeRetryDefaults, vertexFetch } from "./transport.mjs";
 
 const id = "vertex-native-text-transport";
-const version = "1.2.0";
+const version = "1.2.1";
 const context = globalThis.SillyTavern?.getContext?.();
 const registered = Symbol.for(id);
 const num = new Intl.NumberFormat("zh-CN");
@@ -115,7 +115,7 @@ if (globalThis.__TAURITAVERN__ && context?.extensionSettings && !globalThis[regi
     const retrySeconds = field(routing, "首次重试间隔（秒）", stored.retrySeconds ?? resumeRetryDefaults.retrySeconds, { min: 0, max: 300 });
     const fallbackRegions = field(routing, "429 备用区域", stored.fallbackRegions, { placeholder: "最多两个，例如 us, eu" });
 
-    const input = group("输入转码", "实验功能。只处理能和酒馆原楼层逐字匹配的文本。自动档也会比较原文。", true);
+    const input = group("输入转码", "实验功能。只转换能唯一匹配的楼层，核对时忽略首尾空白和换行格式差异。自动档也会比较原文。", true);
     const encoding = field(input, "转码方式", stored.inputEncoding ?? "off", { choices: encodings });
     const inputScope = field(input, "转码范围", stored.inputScope ?? "current", { choices: [
       ["current", "本轮用户输入"], ["recent", "本轮输入＋最近两条 AI 楼层"], ["chat", "可核验的聊天楼层"],
